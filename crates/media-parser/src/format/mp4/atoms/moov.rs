@@ -4,12 +4,13 @@
 //! and track information. This module provides functions to efficiently locate
 //! the `moov` box in both local and remote files using partial reads.
 
-use super::read::{read_box, read_box_header};
+use super::read::read_box;
 use crate::errors::{MediaParserError, Result};
+use crate::helpers::{read_u32_be, read_u64_be};
 use crate::stream::{StreamReader, try_copy_bytes, try_zeroed_bytes};
 
 const HEAD_SIZE: usize = 8 * 1024;
-const TAIL_SIZE: usize = 512 * 1024;
+const MAX_NAVIGATION_READS: usize = 1024;
 /// Maximum accepted moov box size (100 MiB) to avoid unbounded allocations.
 const MAX_MOOV_SIZE: u64 = 100 * 1024 * 1024;
 
@@ -21,23 +22,15 @@ pub(crate) fn parse_moov_payload(data: &[u8]) -> Result<&[u8]> {
       .ok_or_else(|| MediaParserError::InvalidFormat("invalid moov box".to_string()))
 }
 
-/// Valid child boxes that can appear inside moov.
-const MOOV_CHILD_FOURCCS: &[[u8; 4]] = &[
-   *b"mvhd", // Movie Header (required, usually first)
-   *b"trak", // Track (required, 1+)
-   *b"udta", // User Data
-   *b"meta", // Metadata
-];
-
 /// Locates and reads the entire `moov` box from an MP4 file.
 ///
-/// Search strategy:
-/// 1. First 8 KB - iterate boxes (streaming-optimized files)
-/// 2. Last 512 KB - pattern search for "moov" (traditional files)
+/// Walks top-level box headers using a reusable 8 KiB window, skipping box payloads.
+/// At most 1,024 reads after the initial window are used to locate `moov`.
 ///
 /// # Errors
 ///
-/// Returns [`MediaParserError::InvalidFormat`] if the `moov` box is not found.
+/// Returns [`MediaParserError::InvalidFormat`] if the scan reaches its limit, a box is invalid,
+/// or no `moov` box exists.
 ///
 /// # Example
 ///
@@ -52,140 +45,122 @@ const MOOV_CHILD_FOURCCS: &[[u8; 4]] = &[
 /// # }
 /// ```
 pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>> {
-   // Strategy 1: Head - iterate aligned boxes
-   // Read before asking for size so HTTP readers can learn it from Content-Range
-   // and avoid a separate HEAD request.
-   let mut head_buf = try_zeroed_bytes(HEAD_SIZE, "moov head buffer")?;
-   let head_read = reader.read_at(0, &mut head_buf).await?;
-   head_buf.truncate(head_read);
+   // The initial HTTP range can provide the size without a separate HEAD request.
+   let mut window = try_zeroed_bytes(HEAD_SIZE, "moov scan buffer")?;
+   let mut filled = reader.read_at(0, &mut window).await?;
    let file_size = reader.size().await?;
-
-   if let Some((pos, size)) = find_moov_aligned(&head_buf, 0) {
-      return read_moov_at(reader, pos, size, &head_buf, 0).await;
+   if filled == 0 && file_size != 0 {
+      return Err(MediaParserError::InvalidFormat(
+         "truncated MP4 box header at 0".into(),
+      ));
    }
 
-   // Strategy 2: Tail - pattern search for "moov" fourcc
-   let tail_len = TAIL_SIZE.min(usize::try_from(file_size).unwrap_or(usize::MAX));
-   let tail_offset = file_size.saturating_sub(tail_len as u64);
-   let mut tail_buf = try_zeroed_bytes(tail_len, "moov tail buffer")?;
-   let _ = reader.read_at(tail_offset, &mut tail_buf).await?;
+   let mut pos = 0u64;
+   let mut start = 0;
+   let mut navigation_reads = 0;
+   while pos < file_size {
+      let prefix = &window[start..filled];
+      let size32 = read_u32_be(prefix, 0).unwrap_or_default();
+      let header_len = if prefix.len() >= 8 && size32 == 1 {
+         16
+      } else {
+         8
+      };
 
-   if let Some((pos, size)) = find_moov_pattern(&tail_buf, tail_offset, file_size) {
-      return read_moov_at(reader, pos, size, &tail_buf, tail_offset).await;
+      if prefix.len() < header_len {
+         let remaining = file_size - pos;
+         if remaining < header_len as u64 {
+            return Err(MediaParserError::InvalidFormat(format!(
+               "truncated MP4 box header at {pos}"
+            )));
+         }
+         if navigation_reads == MAX_NAVIGATION_READS {
+            return Err(MediaParserError::InvalidFormat(
+               "moov navigation read limit exceeded".into(),
+            ));
+         }
+
+         let buffered = prefix.len();
+         let read_end = if buffered == 0 {
+            remaining.min(HEAD_SIZE as u64) as usize
+         } else {
+            window.copy_within(start..filled, 0);
+            header_len
+         };
+         navigation_reads += 1;
+         let read = reader
+            .read_at(pos + buffered as u64, &mut window[buffered..read_end])
+            .await?;
+         if read == 0 {
+            return Err(MediaParserError::InvalidFormat(format!(
+               "truncated MP4 box header at {pos}"
+            )));
+         }
+         start = 0;
+         filled = buffered + read;
+         continue;
+      }
+
+      let size = if header_len == 16 {
+         read_u64_be(prefix, 8).expect("extended header is buffered")
+      } else {
+         u64::from(size32)
+      };
+      let Some(next) = pos
+         .checked_add(size)
+         .filter(|&end| size >= header_len as u64 && end <= file_size)
+      else {
+         return Err(MediaParserError::InvalidFormat(format!(
+            "invalid MP4 box size {size} at {pos}"
+         )));
+      };
+
+      if &prefix[4..8] == b"moov" {
+         return read_moov_at(reader, pos, size, prefix).await;
+      }
+      start += size.min(prefix.len() as u64) as usize;
+      pos = next;
    }
 
-   Err(crate::errors::MediaParserError::InvalidFormat(
-      "moov box not found".into(),
-   ))
+   Err(MediaParserError::InvalidFormat("moov box not found".into()))
 }
 
-/// Read moov from buffer or directly from reader.
 async fn read_moov_at(
    reader: &dyn StreamReader,
    pos: u64,
    size: u64,
-   buf: &[u8],
-   buf_offset: u64,
+   prefix: &[u8],
 ) -> Result<Vec<u8>> {
    if size > MAX_MOOV_SIZE {
-      return Err(crate::errors::MediaParserError::InvalidFormat(format!(
-         "moov box too large: {} bytes",
-         size
+      return Err(MediaParserError::InvalidFormat(format!(
+         "moov box too large: {size} bytes"
       )));
    }
-
-   let rel_offset = pos.checked_sub(buf_offset).ok_or_else(|| {
-      crate::errors::MediaParserError::InvalidFormat("moov offset underflow".into())
-   })?;
-   let local_start = usize::try_from(rel_offset)
-      .map_err(|_| crate::errors::MediaParserError::InvalidFormat("moov offset overflow".into()))?;
-   let size_usize = usize::try_from(size)
-      .map_err(|_| crate::errors::MediaParserError::InvalidFormat("moov box too large".into()))?;
-
-   if let Some(local_end) = local_start.checked_add(size_usize)
-      && local_end <= buf.len()
-   {
-      return try_copy_bytes(&buf[local_start..local_end], "moov buffered copy");
+   let size = usize::try_from(size)
+      .map_err(|_| MediaParserError::InvalidFormat("moov box too large".into()))?;
+   if let Some(moov) = prefix.get(..size) {
+      return try_copy_bytes(moov, "moov buffered copy");
    }
 
-   let mut moov_buf = allocate_moov_buffer(size_usize)?;
-   let buffered = buf
-      .get(local_start..)
-      .map_or(0, |available| available.len().min(size_usize));
-   if buffered != 0 {
-      moov_buf[..buffered].copy_from_slice(&buf[local_start..local_start + buffered]);
+   let mut moov = allocate_moov_buffer(size)?;
+   let mut filled = prefix.len();
+   moov[..filled].copy_from_slice(prefix);
+   while filled < size {
+      let read = reader
+         .read_at(pos + filled as u64, &mut moov[filled..])
+         .await?;
+      if read == 0 {
+         return Err(MediaParserError::InvalidFormat(format!(
+            "truncated moov box: expected {size} bytes, read {filled}"
+         )));
+      }
+      filled += read;
    }
-
-   let read_offset = pos.checked_add(buffered as u64).ok_or_else(|| {
-      crate::errors::MediaParserError::InvalidFormat("moov offset overflow".into())
-   })?;
-   let read = reader
-      .read_at(read_offset, &mut moov_buf[buffered..])
-      .await?;
-   let total_read = buffered + read;
-   if total_read != size_usize {
-      return Err(crate::errors::MediaParserError::InvalidFormat(format!(
-         "truncated moov box: expected {} bytes, read {}",
-         size_usize, total_read
-      )));
-   }
-   Ok(moov_buf)
+   Ok(moov)
 }
 
 fn allocate_moov_buffer(len: usize) -> Result<Vec<u8>> {
    try_zeroed_bytes(len, "moov buffer")
-}
-
-/// Find moov by iterating aligned boxes (for head).
-fn find_moov_aligned(buf: &[u8], base_offset: u64) -> Option<(u64, u64)> {
-   let mut offset = 0usize;
-   while let Some(h) = read_box_header(buf, offset) {
-      if &h.fourcc == b"moov" {
-         return Some((base_offset.checked_add(offset as u64)?, h.total_size as u64));
-      }
-      offset = offset.checked_add(h.total_size)?;
-   }
-   None
-}
-
-/// Check if first child box has a valid moov child fourcc.
-fn has_valid_moov_child(buf: &[u8], payload_start: usize, payload_size: usize) -> bool {
-   let Some(child_header) = read_box_header(buf, payload_start) else {
-      return false;
-   };
-   child_header.total_size <= payload_size && MOOV_CHILD_FOURCCS.contains(&child_header.fourcc)
-}
-
-/// Find moov by pattern search (for tail/unaligned buffers).
-fn find_moov_pattern(buf: &[u8], base_offset: u64, file_size: u64) -> Option<(u64, u64)> {
-   for i in 4..buf.len().saturating_sub(4) {
-      if &buf[i..i + 4] == b"moov" {
-         let Some(box_offset) = i.checked_sub(4) else {
-            continue;
-         };
-         let Some(header) = read_box_header(buf, box_offset) else {
-            continue;
-         };
-         let Some(box_start) = base_offset.checked_add(box_offset as u64) else {
-            continue;
-         };
-         let box_size = header.total_size as u64;
-         let Some(payload_start) = box_offset.checked_add(header.header_len) else {
-            continue;
-         };
-         let payload_size = header.total_size - header.header_len;
-
-         // Validate: box fits in file AND has valid first child
-         if box_start
-            .checked_add(box_size)
-            .is_some_and(|box_end| box_end <= file_size)
-            && has_valid_moov_child(buf, payload_start, payload_size)
-         {
-            return Some((box_start, box_size));
-         }
-      }
-   }
-   None
 }
 
 #[cfg(test)]
@@ -225,8 +200,12 @@ mod tests {
       }
    }
 
+   #[derive(Default)]
    struct RecordingReader {
       data: Vec<u8>,
+      tail: Option<(u64, Vec<u8>)>,
+      file_size: Option<u64>,
+      max_read: Option<usize>,
       reads: Mutex<Vec<(u64, usize)>>,
    }
 
@@ -234,16 +213,25 @@ mod tests {
    impl StreamReader for RecordingReader {
       async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
          self.reads.lock().unwrap().push((offset, buf.len()));
-         let start = usize::try_from(offset)
-            .unwrap_or(usize::MAX)
-            .min(self.data.len());
-         let read = buf.len().min(self.data.len() - start);
-         buf[..read].copy_from_slice(&self.data[start..start + read]);
+         let (start, data) = self
+            .tail
+            .as_ref()
+            .filter(|(start, _)| offset >= *start)
+            .map_or((0, &self.data), |(start, data)| (*start, data));
+         let source = usize::try_from(offset - start)
+            .ok()
+            .and_then(|start| data.get(start..))
+            .unwrap_or_default();
+         let read = buf
+            .len()
+            .min(source.len())
+            .min(self.max_read.unwrap_or(usize::MAX));
+         buf[..read].copy_from_slice(&source[..read]);
          Ok(read)
       }
 
       async fn size(&self) -> Result<u64> {
-         Ok(self.data.len() as u64)
+         Ok(self.file_size.unwrap_or(self.data.len() as u64))
       }
    }
 
@@ -315,7 +303,7 @@ mod tests {
       data.extend_from_slice(&moov);
       let reader = RecordingReader {
          data,
-         reads: Mutex::new(Vec::new()),
+         ..Default::default()
       };
 
       let actual = find_and_read_moov_box(&reader).await.unwrap();
@@ -330,111 +318,166 @@ mod tests {
       );
    }
 
-   /// A `free` box followed by a `skip` box whose extended size overflows the next offset.
-   fn overflowing_box_offset_buf() -> Vec<u8> {
-      let mut buf = make_box(b"free", 0);
-      buf.extend_from_slice(&1u32.to_be_bytes());
-      buf.extend_from_slice(b"skip");
-      buf.extend_from_slice(&u64::MAX.to_be_bytes());
-      buf
+   #[tokio::test]
+   async fn jumps_over_extended_mdat_to_a_large_moov_before_other_boxes() {
+      let mdat_size = u64::from(u32::MAX) + 1024;
+      let mut head = make_box(b"ftyp", 8);
+      let moov_offset = head.len() as u64 + mdat_size;
+      head.extend(extended_header(b"mdat", mdat_size));
+      head.resize(HEAD_SIZE, 0);
+      let mut moov = make_moov_with_mvhd();
+      moov.extend(make_box(b"free", 512 * 1024));
+      let moov_size = moov.len() as u32;
+      moov[..4].copy_from_slice(&moov_size.to_be_bytes());
+      let embedded_moov = make_moov_with_mvhd();
+      head[128..128 + embedded_moov.len()].copy_from_slice(&embedded_moov);
+      let tail = [moov.clone(), make_box(b"free", 0)].concat();
+      let reader = RecordingReader {
+         data: head,
+         file_size: Some(moov_offset + tail.len() as u64),
+         tail: Some((moov_offset, tail)),
+         ..Default::default()
+      };
+
+      assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
+      assert_eq!(
+         *reader.reads.lock().unwrap(),
+         [
+            (0, HEAD_SIZE),
+            (moov_offset, HEAD_SIZE),
+            (moov_offset + HEAD_SIZE as u64, moov.len() - HEAD_SIZE),
+         ]
+      );
    }
 
    #[rstest]
-   #[case::at_start(make_box(b"moov", 16), Some((0, 24)))]
-   #[case::after_ftyp([make_box(b"ftyp", 8), make_box(b"moov", 16)].concat(), Some((16, 24)))]
-   #[case::overflowing_box_offset(overflowing_box_offset_buf(), None)]
-   #[case::moov_not_found(make_box(b"ftyp", 8), None)]
-   fn test_find_moov_aligned(#[case] buf: Vec<u8>, #[case] expected: Option<(u64, u64)>) {
-      let result = find_moov_aligned(&buf, 0);
-      assert_eq!(result, expected);
+   #[case::standard_header(make_moov_with_mvhd(), 5, 3)]
+   #[case::extended_header(make_extended_moov_with_mvhd(), 12, 4)]
+   #[tokio::test]
+   async fn completes_a_header_split_at_the_window_edge(
+      #[case] moov: Vec<u8>,
+      #[case] prefix: usize,
+      #[case] missing: usize,
+   ) {
+      let data = [make_box(b"free", HEAD_SIZE - prefix - 8), moov.clone()].concat();
+      let reader = RecordingReader {
+         data,
+         ..Default::default()
+      };
+
+      assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
+      assert_eq!(
+         *reader.reads.lock().unwrap(),
+         [
+            (0, HEAD_SIZE),
+            (HEAD_SIZE as u64, missing),
+            ((HEAD_SIZE + missing) as u64, moov.len() - prefix - missing),
+         ]
+      );
+   }
+
+   #[tokio::test]
+   async fn walks_many_small_boxes_with_one_read_per_window() {
+      let moov = make_moov_with_mvhd();
+      let data = [make_box(b"free", 0).repeat(10_000), moov.clone()].concat();
+      let reader = RecordingReader {
+         data,
+         ..Default::default()
+      };
+
+      assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
+      assert_eq!(reader.reads.lock().unwrap().len(), 10);
+   }
+
+   #[tokio::test]
+   async fn reads_a_large_moov_in_partials_without_using_the_navigation_budget() {
+      let moov = make_box(b"moov", 8 * 1024);
+      let reader = RecordingReader {
+         data: moov.clone(),
+         max_read: Some(5),
+         ..Default::default()
+      };
+
+      assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
+      let reads = reader.reads.lock().unwrap();
+      assert_eq!(reads[..3], [(0, HEAD_SIZE), (5, 3), (8, moov.len() - 8)]);
+      assert!(reads.len() > 1025);
    }
 
    #[rstest]
-   #[case::standard_moov(make_moov_with_mvhd())]
-   #[case::extended_moov(make_extended_moov_with_mvhd())]
-   fn test_find_moov_pattern_unaligned(#[case] moov: Vec<u8>) {
-      // Simulate tail buffer that starts mid-file
-      let mut buf = vec![0u8; 100]; // garbage prefix
-      let moov_size = moov.len();
-      buf.extend(moov);
-      let file_size = 10000u64;
-      let base_offset = file_size - buf.len() as u64;
+   #[case::last_allowed_read(1024, 8, true)]
+   #[case::over_budget(1025, 8, false)]
+   #[case::partial_header_over_budget(512, 4, false)]
+   #[tokio::test]
+   async fn limits_navigation_reads(
+      #[case] free_boxes: usize,
+      #[case] max_read: usize,
+      #[case] found: bool,
+   ) {
+      let moov = make_moov_with_mvhd();
+      let data = [make_box(b"free", 0).repeat(free_boxes), moov.clone()].concat();
+      let reader = RecordingReader {
+         data,
+         max_read: Some(max_read),
+         ..Default::default()
+      };
 
-      let result = find_moov_pattern(&buf, base_offset, file_size);
-
-      assert_eq!(
-         result,
-         Some((base_offset + 100, u64::try_from(moov_size).unwrap()))
-      );
+      let result = find_and_read_moov_box(&reader).await;
+      if found {
+         assert_eq!(result.unwrap(), moov);
+         assert!(reader.reads.lock().unwrap().len() > 1025);
+      } else {
+         assert!(matches!(result, Err(MediaParserError::InvalidFormat(_))));
+         assert_eq!(reader.reads.lock().unwrap().len(), 1025);
+      }
    }
 
-   #[test]
-   fn test_find_moov_pattern_accepts_partial_moov_with_child_header() {
-      let mut buf = make_moov_with_mvhd();
-      let moov_size = buf.len();
-      buf.truncate(16);
-      let base_offset = 10_000u64;
-      let file_size = base_offset + u64::try_from(moov_size).unwrap();
-
-      assert_eq!(
-         find_moov_pattern(&buf, base_offset, file_size),
-         Some((base_offset, u64::try_from(moov_size).unwrap()))
-      );
+   fn extended_header(fourcc: &[u8; 4], size: u64) -> Vec<u8> {
+      [1u32.to_be_bytes().as_slice(), fourcc, &size.to_be_bytes()].concat()
    }
 
-   #[test]
-   fn test_find_extended_moov_pattern_at_buffer_start() {
-      let buf = make_extended_moov_with_mvhd();
-      let base_offset = 10_000u64;
-      let file_size = base_offset + u64::try_from(buf.len()).unwrap();
+   #[rstest]
+   #[case::zero_size([0u32.to_be_bytes().as_slice(), b"free"].concat(), 8)]
+   #[case::undersized(extended_header(b"moov", 15), 16)]
+   #[case::past_eof([64u32.to_be_bytes().as_slice(), b"moov"].concat(), 8)]
+   #[case::overflow([make_box(b"free", 0), extended_header(b"moov", u64::MAX)].concat(), u64::MAX)]
+   #[case::too_large(extended_header(b"moov", MAX_MOOV_SIZE + 1), MAX_MOOV_SIZE + 1)]
+   #[tokio::test]
+   async fn rejects_invalid_sizes_before_further_reads(
+      #[case] data: Vec<u8>,
+      #[case] file_size: u64,
+   ) {
+      let reader = RecordingReader {
+         data,
+         file_size: Some(file_size),
+         ..Default::default()
+      };
 
-      let result = find_moov_pattern(&buf, base_offset, file_size);
-
-      assert_eq!(
-         result,
-         Some((base_offset, u64::try_from(buf.len()).unwrap()))
-      );
+      assert!(matches!(
+         find_and_read_moov_box(&reader).await,
+         Err(MediaParserError::InvalidFormat(_))
+      ));
+      assert_eq!(*reader.reads.lock().unwrap(), [(0, HEAD_SIZE)]);
    }
 
-   #[test]
-   fn test_find_moov_pattern_rejects_fake_moov() {
-      // moov without valid child should be rejected
-      let mut buf = vec![0u8; 100];
-      buf.extend(make_box(b"moov", 16)); // moov with zeros (no valid child)
-      let file_size = 10000u64;
-      let base_offset = file_size - buf.len() as u64;
+   #[rstest]
+   #[case::header(5)]
+   #[case::body(24)]
+   #[tokio::test]
+   async fn rejects_a_read_that_stops_making_progress(#[case] end: usize) {
+      let mut data = make_moov_with_mvhd();
+      let file_size = Some(data.len() as u64);
+      data.truncate(end);
+      let reader = RecordingReader {
+         data,
+         file_size,
+         ..Default::default()
+      };
 
-      let result = find_moov_pattern(&buf, base_offset, file_size);
-      assert!(result.is_none()); // Should reject fake moov
-   }
-
-   #[test]
-   fn test_find_moov_pattern_rejects_undersized_child_box() {
-      let mut buf = 16u32.to_be_bytes().to_vec();
-      buf.extend_from_slice(b"moov");
-      buf.extend_from_slice(&4u32.to_be_bytes());
-      buf.extend_from_slice(b"mvhd");
-
-      assert_eq!(find_moov_pattern(&buf, 0, buf.len() as u64), None);
-   }
-
-   #[test]
-   fn test_find_moov_pattern_rejects_child_larger_than_moov() {
-      let mut buf = 16u32.to_be_bytes().to_vec();
-      buf.extend_from_slice(b"moov");
-      buf.extend_from_slice(&32u32.to_be_bytes());
-      buf.extend_from_slice(b"mvhd");
-
-      assert_eq!(find_moov_pattern(&buf, 0, buf.len() as u64), None);
-   }
-
-   #[test]
-   fn test_find_moov_pattern_rejects_overflowing_file_end() {
-      let mut buf = Vec::new();
-      buf.extend_from_slice(&8u32.to_be_bytes());
-      buf.extend_from_slice(b"moov");
-      buf.extend_from_slice(b"mvhd");
-
-      assert_eq!(find_moov_pattern(&buf, u64::MAX - 1, u64::MAX), None);
+      assert!(matches!(
+         find_and_read_moov_box(&reader).await,
+         Err(MediaParserError::InvalidFormat(_))
+      ));
+      assert_eq!(reader.reads.lock().unwrap()[1].0, end as u64);
    }
 }
