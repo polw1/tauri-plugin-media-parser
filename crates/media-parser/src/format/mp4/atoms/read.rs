@@ -9,13 +9,19 @@ use crate::helpers::{read_u32_be, read_u64_be};
 
 /// Box header info (without payload reference).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct BoxHeader {
+pub(super) struct BoxHeader {
    /// 4-byte box type identifier (fourcc)
-   pub fourcc: [u8; 4],
+   pub(super) fourcc: [u8; 4],
    /// Header length (8 for standard, 16 for extended)
-   pub header_len: usize,
+   pub(super) header_len: usize,
    /// Total box size including header
-   pub total_size: usize,
+   pub(super) total_size: u64,
+}
+
+#[derive(Debug)]
+pub(super) enum BoxHeaderError {
+   Incomplete(usize),
+   InvalidSize(u64),
 }
 
 /// Result of reading a box at a specific offset.
@@ -34,38 +40,25 @@ pub struct BoxRead<'a> {
    pub payload: &'a [u8],
 }
 
-/// Reads only the box header.
-///
-/// Unlike `read_box`, this only needs the header bytes (8 or 16),
-/// not the entire box content. Useful for discovering box positions
-/// when the full box may extend beyond the buffer.
+/// Reads a header at the start of the slice. An incomplete header reports its required length.
 #[inline]
-pub fn read_box_header(data: &[u8], offset: usize) -> Option<BoxHeader> {
-   let standard_header_end = offset.checked_add(8)?;
-   let standard_header = data.get(offset..standard_header_end)?;
-   let size32 = read_u32_be(standard_header, 0)?;
-
-   let (header_len, total_size) = if size32 == 1 {
-      let extended_header_end = offset.checked_add(16)?;
-      let extended_size = read_u64_be(data.get(standard_header_end..extended_header_end)?, 0)?;
-      (16, usize::try_from(extended_size).ok()?)
-   } else if size32 == 0 {
-      return None;
-   } else {
-      (8, size32 as usize)
+pub(super) fn read_box_header(data: &[u8]) -> Result<BoxHeader, BoxHeaderError> {
+   let size32 = read_u32_be(data, 0).ok_or(BoxHeaderError::Incomplete(8))?;
+   let (header_len, total_size) = match size32 {
+      1 => (
+         16,
+         read_u64_be(data, 8).ok_or(BoxHeaderError::Incomplete(16))?,
+      ),
+      _ if data.len() < 8 => return Err(BoxHeaderError::Incomplete(8)),
+      _ => (8, u64::from(size32)),
    };
 
-   if total_size < header_len {
-      return None;
+   if total_size < header_len as u64 {
+      return Err(BoxHeaderError::InvalidSize(total_size));
    }
 
-   Some(BoxHeader {
-      fourcc: [
-         standard_header[4],
-         standard_header[5],
-         standard_header[6],
-         standard_header[7],
-      ],
+   Ok(BoxHeader {
+      fourcc: [data[4], data[5], data[6], data[7]],
       header_len,
       total_size,
    })
@@ -107,15 +100,15 @@ pub fn read_box_header(data: &[u8], offset: usize) -> Option<BoxHeader> {
 /// ```
 #[inline]
 pub fn read_box(data: &[u8], offset: usize) -> Option<BoxRead<'_>> {
-   let header = read_box_header(data, offset)?;
-   let payload_start = offset.checked_add(header.header_len)?;
-   let box_end = offset.checked_add(header.total_size)?;
-   let payload = data.get(payload_start..box_end)?;
+   let data = data.get(offset..)?;
+   let header = read_box_header(data).ok()?;
+   let total_size = usize::try_from(header.total_size).ok()?;
+   let payload = data.get(header.header_len..total_size)?;
 
    Some(BoxRead {
       fourcc: header.fourcc,
       header_len: header.header_len,
-      total_size: header.total_size,
+      total_size,
       payload,
    })
 }
@@ -188,13 +181,10 @@ mod tests {
 
    #[cfg(target_pointer_width = "32")]
    #[test]
-   fn test_read_box_header_rejects_unrepresentable_extended_size() {
-      let mut data = Vec::new();
-      data.extend_from_slice(&1u32.to_be_bytes());
-      data.extend_from_slice(b"mdat");
-      data.extend_from_slice(&u64::MAX.to_be_bytes());
-
-      assert!(read_box_header(&data, 0).is_none());
+   fn test_read_box_rejects_unrepresentable_extended_size() {
+      let data = unrepresentable_extended_size_data();
+      assert_eq!(read_box_header(&data[8..]).unwrap().total_size, u64::MAX);
+      assert!(read_box(&data, 8).is_none());
    }
 
    #[test]

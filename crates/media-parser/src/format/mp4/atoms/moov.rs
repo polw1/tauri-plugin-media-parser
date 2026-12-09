@@ -4,9 +4,8 @@
 //! and track information. This module provides functions to efficiently locate
 //! the `moov` box in both local and remote files using partial reads.
 
-use super::read::read_box;
+use super::read::{BoxHeaderError, read_box, read_box_header};
 use crate::errors::{MediaParserError, Result};
-use crate::helpers::{read_u32_be, read_u64_be};
 use crate::stream::{StreamReader, try_copy_bytes, try_zeroed_bytes};
 
 const HEAD_SIZE: usize = 8 * 1024;
@@ -50,9 +49,7 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
    let mut filled = reader.read_at(0, &mut window).await?;
    let file_size = reader.size().await?;
    if filled == 0 && file_size != 0 {
-      return Err(MediaParserError::InvalidFormat(
-         "truncated MP4 box header at 0".into(),
-      ));
+      return Err(truncated_box_header(0));
    }
 
    let mut pos = 0u64;
@@ -60,62 +57,41 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
    let mut navigation_reads = 0;
    while pos < file_size {
       let prefix = &window[start..filled];
-      let size32 = read_u32_be(prefix, 0).unwrap_or_default();
-      let header_len = if prefix.len() >= 8 && size32 == 1 {
-         16
-      } else {
-         8
-      };
+      let header = match read_box_header(prefix) {
+         Ok(header) => header,
+         Err(BoxHeaderError::InvalidSize(size)) => return Err(invalid_box_size(pos, size)),
+         Err(BoxHeaderError::Incomplete(header_len)) => {
+            let remaining = file_size - pos;
+            if remaining < header_len as u64 {
+               return Err(truncated_box_header(pos));
+            }
+            if navigation_reads == MAX_NAVIGATION_READS {
+               return Err(MediaParserError::InvalidFormat(
+                  "moov navigation read limit exceeded".into(),
+               ));
+            }
 
-      if prefix.len() < header_len {
-         let remaining = file_size - pos;
-         if remaining < header_len as u64 {
-            return Err(MediaParserError::InvalidFormat(format!(
-               "truncated MP4 box header at {pos}"
-            )));
-         }
-         if navigation_reads == MAX_NAVIGATION_READS {
-            return Err(MediaParserError::InvalidFormat(
-               "moov navigation read limit exceeded".into(),
-            ));
-         }
-
-         let buffered = prefix.len();
-         let read_end = if buffered == 0 {
-            remaining.min(HEAD_SIZE as u64) as usize
-         } else {
+            let buffered = prefix.len();
             window.copy_within(start..filled, 0);
-            header_len
-         };
-         navigation_reads += 1;
-         let read = reader
-            .read_at(pos + buffered as u64, &mut window[buffered..read_end])
-            .await?;
-         if read == 0 {
-            return Err(MediaParserError::InvalidFormat(format!(
-               "truncated MP4 box header at {pos}"
-            )));
+            let read_end = remaining.min(HEAD_SIZE as u64) as usize;
+            navigation_reads += 1;
+            let read = reader
+               .read_at(pos + buffered as u64, &mut window[buffered..read_end])
+               .await?;
+            if read == 0 {
+               return Err(truncated_box_header(pos));
+            }
+            start = 0;
+            filled = buffered + read;
+            continue;
          }
-         start = 0;
-         filled = buffered + read;
-         continue;
-      }
-
-      let size = if header_len == 16 {
-         read_u64_be(prefix, 8).expect("extended header is buffered")
-      } else {
-         u64::from(size32)
       };
-      let Some(next) = pos
-         .checked_add(size)
-         .filter(|&end| size >= header_len as u64 && end <= file_size)
-      else {
-         return Err(MediaParserError::InvalidFormat(format!(
-            "invalid MP4 box size {size} at {pos}"
-         )));
+      let size = header.total_size;
+      let Some(next) = pos.checked_add(size).filter(|&end| end <= file_size) else {
+         return Err(invalid_box_size(pos, size));
       };
 
-      if &prefix[4..8] == b"moov" {
+      if header.fourcc == *b"moov" {
          return read_moov_at(reader, pos, size, prefix).await;
       }
       start += size.min(prefix.len() as u64) as usize;
@@ -123,6 +99,14 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
    }
 
    Err(MediaParserError::InvalidFormat("moov box not found".into()))
+}
+
+fn truncated_box_header(pos: u64) -> MediaParserError {
+   MediaParserError::InvalidFormat(format!("truncated MP4 box header at {pos}"))
+}
+
+fn invalid_box_size(pos: u64, size: u64) -> MediaParserError {
+   MediaParserError::InvalidFormat(format!("invalid MP4 box size {size} at {pos}"))
 }
 
 async fn read_moov_at(
@@ -167,38 +151,7 @@ fn allocate_moov_buffer(len: usize) -> Result<Vec<u8>> {
 mod tests {
    use super::*;
    use rstest::rstest;
-   use std::sync::{
-      Mutex,
-      atomic::{AtomicBool, Ordering},
-   };
-
-   struct ReadBeforeSizeReader {
-      data: Vec<u8>,
-      read_started: AtomicBool,
-   }
-
-   #[async_trait::async_trait]
-   impl StreamReader for ReadBeforeSizeReader {
-      async fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize> {
-         self.read_started.store(true, Ordering::Relaxed);
-         let start = usize::try_from(offset).unwrap_or(usize::MAX);
-         let Some(source) = self.data.get(start..) else {
-            return Ok(0);
-         };
-         let read = buf.len().min(source.len());
-         buf[..read].copy_from_slice(&source[..read]);
-         Ok(read)
-      }
-
-      async fn size(&self) -> Result<u64> {
-         if !self.read_started.load(Ordering::Relaxed) {
-            return Err(MediaParserError::Other(
-               "size was requested before the initial range read".to_string(),
-            ));
-         }
-         Ok(self.data.len() as u64)
-      }
-   }
+   use std::sync::Mutex;
 
    #[derive(Default)]
    struct RecordingReader {
@@ -231,6 +184,11 @@ mod tests {
       }
 
       async fn size(&self) -> Result<u64> {
+         if self.reads.lock().unwrap().is_empty() {
+            return Err(MediaParserError::Other(
+               "size was requested before the initial range read".to_string(),
+            ));
+         }
          Ok(self.file_size.unwrap_or(self.data.len() as u64))
       }
    }
@@ -268,20 +226,16 @@ mod tests {
    /// Create an extended-size moov box with a valid mvhd child inside.
    fn make_extended_moov_with_mvhd() -> Vec<u8> {
       let mvhd = make_box(b"mvhd", 100);
-      let total = 16 + mvhd.len();
-      let mut buf = Vec::with_capacity(total);
-      buf.extend_from_slice(&1u32.to_be_bytes());
-      buf.extend_from_slice(b"moov");
-      buf.extend_from_slice(&(total as u64).to_be_bytes());
+      let mut buf = extended_header(b"moov", 16 + mvhd.len() as u64);
       buf.extend(mvhd);
       buf
    }
 
    #[tokio::test]
    async fn reads_the_head_before_requesting_stream_size() {
-      let reader = ReadBeforeSizeReader {
+      let reader = RecordingReader {
          data: make_moov_with_mvhd(),
-         read_started: AtomicBool::new(false),
+         ..Default::default()
       };
 
       let moov = find_and_read_moov_box(&reader)
@@ -351,13 +305,13 @@ mod tests {
    }
 
    #[rstest]
-   #[case::standard_header(make_moov_with_mvhd(), 5, 3)]
-   #[case::extended_header(make_extended_moov_with_mvhd(), 12, 4)]
+   #[case::standard_header(make_moov_with_mvhd(), 5)]
+   #[case::extended_header(make_extended_moov_with_mvhd(), 12)]
+   #[case::extended_header_split_fourcc(make_extended_moov_with_mvhd(), 5)]
    #[tokio::test]
    async fn completes_a_header_split_at_the_window_edge(
       #[case] moov: Vec<u8>,
       #[case] prefix: usize,
-      #[case] missing: usize,
    ) {
       let data = [make_box(b"free", HEAD_SIZE - prefix - 8), moov.clone()].concat();
       let reader = RecordingReader {
@@ -368,11 +322,7 @@ mod tests {
       assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
       assert_eq!(
          *reader.reads.lock().unwrap(),
-         [
-            (0, HEAD_SIZE),
-            (HEAD_SIZE as u64, missing),
-            ((HEAD_SIZE + missing) as u64, moov.len() - prefix - missing),
-         ]
+         [(0, HEAD_SIZE), (HEAD_SIZE as u64, moov.len() - prefix),]
       );
    }
 
@@ -400,7 +350,10 @@ mod tests {
 
       assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
       let reads = reader.reads.lock().unwrap();
-      assert_eq!(reads[..3], [(0, HEAD_SIZE), (5, 3), (8, moov.len() - 8)]);
+      assert_eq!(
+         reads[..3],
+         [(0, HEAD_SIZE), (5, HEAD_SIZE - 5), (10, moov.len() - 10)]
+      );
       assert!(reads.len() > 1025);
    }
 
@@ -461,6 +414,7 @@ mod tests {
    }
 
    #[rstest]
+   #[case::empty_header(0)]
    #[case::header(5)]
    #[case::body(24)]
    #[tokio::test]
@@ -478,6 +432,8 @@ mod tests {
          find_and_read_moov_box(&reader).await,
          Err(MediaParserError::InvalidFormat(_))
       ));
-      assert_eq!(reader.reads.lock().unwrap()[1].0, end as u64);
+      let reads = reader.reads.lock().unwrap();
+      assert_eq!(reads.len(), if end == 0 { 1 } else { 2 });
+      assert_eq!(reads.last().unwrap().0, end as u64);
    }
 }
