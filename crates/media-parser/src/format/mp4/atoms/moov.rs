@@ -9,6 +9,7 @@ use crate::errors::{MediaParserError, Result};
 use crate::stream::{StreamReader, try_copy_bytes, try_zeroed_bytes};
 
 const HEAD_SIZE: usize = 8 * 1024;
+const NAVIGATION_WINDOW_SIZE: usize = 32 * 1024;
 const MAX_NAVIGATION_READS: usize = 1024;
 /// Maximum accepted moov box size (100 MiB) to avoid unbounded allocations.
 const MAX_MOOV_SIZE: u64 = 100 * 1024 * 1024;
@@ -23,7 +24,8 @@ pub(crate) fn parse_moov_payload(data: &[u8]) -> Result<&[u8]> {
 
 /// Locates and reads the entire `moov` box from an MP4 file.
 ///
-/// Walks top-level box headers using a reusable 8 KiB window, skipping box payloads.
+/// Walks top-level box headers, skipping box payloads. The initial read and first refill
+/// use up to 8 KiB. Subsequent refills use up to 32 KiB.
 /// At most 1,024 reads after the initial window are used to locate `moov`.
 ///
 /// # Errors
@@ -72,8 +74,19 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
             }
 
             let buffered = prefix.len();
-            window.copy_within(start..filled, 0);
-            let read_end = remaining.min(HEAD_SIZE as u64) as usize;
+            let window_size = if navigation_reads == 0 {
+               HEAD_SIZE
+            } else {
+               NAVIGATION_WINDOW_SIZE
+            };
+            let read_end = remaining.min(window_size as u64) as usize;
+            if read_end > window.len() {
+               let mut expanded = try_zeroed_bytes(read_end, "moov scan buffer")?;
+               expanded[..buffered].copy_from_slice(prefix);
+               window = expanded;
+            } else {
+               window.copy_within(start..filled, 0);
+            }
             navigation_reads += 1;
             let read = reader
                .read_at(pos + buffered as u64, &mut window[buffered..read_end])
@@ -87,6 +100,10 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
          }
       };
       let size = header.total_size;
+      // A UUID box includes a 16-byte user type after the size and fourcc fields.
+      if header.fourcc == *b"uuid" && size < header.header_len as u64 + 16 {
+         return Err(invalid_box_size(pos, size));
+      }
       let Some(next) = pos.checked_add(size).filter(|&end| end <= file_size) else {
          return Err(invalid_box_size(pos, size));
       };
@@ -336,7 +353,80 @@ mod tests {
       };
 
       assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
-      assert_eq!(reader.reads.lock().unwrap().len(), 10);
+      assert_eq!(reader.reads.lock().unwrap().len(), 4);
+   }
+
+   #[rstest]
+   #[case(9_000)]
+   #[case(9_216)]
+   #[tokio::test]
+   async fn finds_moov_after_1200_boxes_larger_than_the_initial_window(#[case] size: usize) {
+      let moov = make_moov_with_mvhd();
+      let data = [make_box(b"free", size - 8).repeat(1200), moov.clone()].concat();
+      let reader = RecordingReader {
+         data,
+         ..Default::default()
+      };
+
+      assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
+      let reads = reader.reads.lock().unwrap();
+      assert_eq!(reads.len(), 302);
+      assert_eq!(
+         reads[..3],
+         [(0, 8_192), (size as u64, 8_192), (2 * size as u64, 32_768)]
+      );
+   }
+
+   #[tokio::test]
+   async fn preserves_a_partial_extended_header_when_growing_the_window() {
+      let mut moov = make_extended_moov_with_mvhd();
+      moov.extend(make_box(b"free", HEAD_SIZE));
+      let size = moov.len() as u64;
+      moov[8..16].copy_from_slice(&size.to_be_bytes());
+      let data = [
+         make_box(b"free", HEAD_SIZE - 8),
+         make_box(b"free", HEAD_SIZE - 5 - 8),
+         moov.clone(),
+      ]
+      .concat();
+      let reader = RecordingReader {
+         data,
+         ..Default::default()
+      };
+
+      assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
+      assert_eq!(
+         *reader.reads.lock().unwrap(),
+         [
+            (0, HEAD_SIZE),
+            (HEAD_SIZE as u64, HEAD_SIZE),
+            ((2 * HEAD_SIZE) as u64, moov.len() - 5),
+         ]
+      );
+   }
+
+   #[rstest]
+   #[case::standard(23, false)]
+   #[case::extended(31, true)]
+   #[tokio::test]
+   async fn rejects_uuid_smaller_than_its_header(#[case] size: u32, #[case] extended: bool) {
+      let data = if extended {
+         extended_header(b"uuid", u64::from(size))
+      } else {
+         [size.to_be_bytes().as_slice(), b"uuid"].concat()
+      };
+      let mut data = data;
+      data.resize(size as usize, 0);
+      let reader = RecordingReader {
+         data,
+         ..Default::default()
+      };
+
+      assert!(matches!(
+         find_and_read_moov_box(&reader).await,
+         Err(MediaParserError::InvalidFormat(message))
+            if message == format!("invalid MP4 box size {size} at 0")
+      ));
    }
 
    #[tokio::test]
@@ -394,7 +484,11 @@ mod tests {
          assert_eq!(result.unwrap(), moov);
          assert!(reader.reads.lock().unwrap().len() > 1025);
       } else {
-         assert!(matches!(result, Err(MediaParserError::InvalidFormat(_))));
+         assert!(matches!(
+            result,
+            Err(MediaParserError::InvalidFormat(message))
+               if message == "moov navigation read limit exceeded"
+         ));
          assert_eq!(reader.reads.lock().unwrap().len(), 1025);
       }
    }
