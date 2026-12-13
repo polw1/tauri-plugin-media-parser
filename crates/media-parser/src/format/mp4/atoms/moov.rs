@@ -61,7 +61,6 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
          Ok(header) => header,
          Err(BoxHeaderError::InvalidSize(size)) => return Err(invalid_box_size(pos, size)),
          Err(BoxHeaderError::Incomplete(header_len)) => {
-            let header_len = if prefix.len() < 8 { 8 } else { header_len };
             let remaining = file_size - pos;
             if remaining < header_len as u64 {
                return Err(truncated_box_header(pos));
@@ -74,11 +73,7 @@ pub async fn find_and_read_moov_box(reader: &dyn StreamReader) -> Result<Vec<u8>
 
             let buffered = prefix.len();
             window.copy_within(start..filled, 0);
-            let read_end = if buffered == 0 {
-               remaining.min(HEAD_SIZE as u64) as usize
-            } else {
-               header_len
-            };
+            let read_end = remaining.min(HEAD_SIZE as u64) as usize;
             navigation_reads += 1;
             let read = reader
                .read_at(pos + buffered as u64, &mut window[buffered..read_end])
@@ -310,13 +305,13 @@ mod tests {
    }
 
    #[rstest]
-   #[case::standard_header(make_moov_with_mvhd(), 5, 3)]
-   #[case::extended_header(make_extended_moov_with_mvhd(), 12, 4)]
+   #[case::standard_header(make_moov_with_mvhd(), 5)]
+   #[case::extended_header(make_extended_moov_with_mvhd(), 12)]
+   #[case::extended_header_split_fourcc(make_extended_moov_with_mvhd(), 5)]
    #[tokio::test]
    async fn completes_a_header_split_at_the_window_edge(
       #[case] moov: Vec<u8>,
       #[case] prefix: usize,
-      #[case] missing: usize,
    ) {
       let data = [make_box(b"free", HEAD_SIZE - prefix - 8), moov.clone()].concat();
       let reader = RecordingReader {
@@ -327,11 +322,7 @@ mod tests {
       assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
       assert_eq!(
          *reader.reads.lock().unwrap(),
-         [
-            (0, HEAD_SIZE),
-            (HEAD_SIZE as u64, missing),
-            ((HEAD_SIZE + missing) as u64, moov.len() - prefix - missing),
-         ]
+         [(0, HEAD_SIZE), (HEAD_SIZE as u64, moov.len() - prefix),]
       );
    }
 
@@ -373,7 +364,10 @@ mod tests {
 
       assert_eq!(find_and_read_moov_box(&reader).await.unwrap(), moov);
       let reads = reader.reads.lock().unwrap();
-      assert_eq!(reads[..3], [(0, HEAD_SIZE), (5, 3), (8, moov.len() - 8)]);
+      assert_eq!(
+         reads[..3],
+         [(0, HEAD_SIZE), (5, HEAD_SIZE - 5), (10, moov.len() - 10)]
+      );
       assert!(reads.len() > 1025);
    }
 
