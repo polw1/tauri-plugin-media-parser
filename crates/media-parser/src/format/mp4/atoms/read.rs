@@ -64,6 +64,29 @@ pub(super) fn read_box_header(data: &[u8]) -> Result<BoxHeader, BoxHeaderError> 
    })
 }
 
+/// Locates a child payload even when the prefix ends inside that child.
+/// The complete box must fit its declared parent.
+#[cfg(h264_backend)]
+pub(in crate::format::mp4) fn prefix_payload(
+   prefix: &[u8],
+   parent: std::ops::Range<u64>,
+   kind: &[u8; 4],
+) -> Option<std::ops::Range<u64>> {
+   let mut offset = parent.start;
+   while offset < parent.end {
+      let header = read_box_header(prefix.get(usize::try_from(offset).ok()?..)?).ok()?;
+      let end = offset.checked_add(header.total_size)?;
+      if end > parent.end {
+         return None;
+      }
+      if &header.fourcc == kind {
+         return Some(offset + header.header_len as u64..end);
+      }
+      offset = end;
+   }
+   None
+}
+
 /// Reads a box at any offset.
 ///
 /// Handles both standard (8-byte) and extended (16-byte) headers.

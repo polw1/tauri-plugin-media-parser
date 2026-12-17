@@ -37,6 +37,8 @@ pub use iter::{Mp4BoxIter, iter_boxes};
 pub use moov::find_and_read_moov_box;
 pub(super) use moov::parse_moov_payload;
 pub use nav::{Mp4Nav, find_box_ref};
+#[cfg(h264_backend)]
+pub(super) use read::prefix_payload;
 pub use read::{BoxRead, read_box};
 pub(super) use tags::find_ilst_in_meta;
 pub use tags::{fourcc_to_key, tag_name};
@@ -52,6 +54,7 @@ pub(super) use sample_timing::SampleTimingTable;
 #[cfg(h264_backend)]
 pub(super) use sample_timing::{
    CompositionOffset, PresentationTimeline, duration_to_ticks, parse_ctts, stts_duration_ticks,
+   sync_sample_times,
 };
 pub(super) use sample_timing::{
    stts_frame_rate, stts_sample_count, ticks_to_duration, track_presentation_offset,

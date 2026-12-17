@@ -440,6 +440,31 @@ impl<'a> TimingWalker<'a> {
    }
 }
 
+/// Presentation times for just the sync samples of a track in decode order.
+#[cfg(h264_backend)]
+pub(in crate::format::mp4) fn sync_sample_times(
+   stts: &[u8],
+   sync: &[u32],
+) -> Option<Vec<(u32, u64)>> {
+   let mut walker = TimingWalker::new(stts, None)?;
+   let mut times = Vec::with_capacity(sync.len());
+   loop {
+      match walker.next_segment() {
+         TimingStep::Segment(segment) => {
+            while let Some(&sample) = sync.get(times.len()) {
+               if sample >= walker.sample_index {
+                  break;
+               }
+               let offset = u64::from(sample.checked_sub(segment.first_sample)?);
+               times.push((sample, segment.decode_tick + offset * segment.sample_delta));
+            }
+         }
+         TimingStep::Exhausted => return (times.len() == sync.len()).then_some(times),
+         TimingStep::Invalid => return None,
+      }
+   }
+}
+
 /// Resolves the presentation offset an `edts`/`elst` applies to a track,
 /// degrading to none for edit lists this parser does not model.
 ///

@@ -13,6 +13,7 @@ use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, HeaderName, Head
 use reqwest::{Client, redirect::Policy};
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -133,6 +134,13 @@ pub trait StreamReader: Send + Sync {
       Ok(buf)
    }
 
+   /// Tries to read disjoint, sorted byte ranges as one operation. The result
+   /// must have one complete buffer per requested range, in order. Return
+   /// `None` if batching is unavailable so callers can use ordinary reads.
+   async fn try_read_ranges(&self, _ranges: &[Range<u64>]) -> Result<Option<Vec<Vec<u8>>>> {
+      Ok(None)
+   }
+
    /// Returns the total size of the stream in bytes.
    async fn size(&self) -> Result<u64>;
 }
@@ -145,6 +153,10 @@ impl<T: StreamReader + ?Sized> StreamReader for &T {
 
    async fn read_vec(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
       (**self).read_vec(offset, len).await
+   }
+
+   async fn try_read_ranges(&self, ranges: &[Range<u64>]) -> Result<Option<Vec<Vec<u8>>>> {
+      (**self).try_read_ranges(ranges).await
    }
 
    async fn size(&self) -> Result<u64> {
@@ -160,6 +172,10 @@ impl<T: StreamReader + ?Sized> StreamReader for Arc<T> {
 
    async fn read_vec(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
       (**self).read_vec(offset, len).await
+   }
+
+   async fn try_read_ranges(&self, ranges: &[Range<u64>]) -> Result<Option<Vec<Vec<u8>>>> {
+      (**self).try_read_ranges(ranges).await
    }
 
    async fn size(&self) -> Result<u64> {

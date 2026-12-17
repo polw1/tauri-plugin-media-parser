@@ -269,6 +269,17 @@ slot until the blocking work finishes. Existing per-request byte limits still ap
 Apple validates coded SPS dimensions against the existing NV12 limits before
 opening VideoToolbox; SPS geometry that cannot be parsed is rejected.
 
+For a remote fast-start MP4, a reader that implements `StreamReader::try_read_ranges`
+can use `format::mp4::thumbnails::SparseKeyframeIndex::from_prefix` with the
+initial bytes and file length. The first video track must have one AVC sample
+per chunk, decode-order presentation, and adjacent `stsz` and `stco` tables.
+The prefix must include the timing and sync tables and the start of `stsz`.
+`try_keyframes_each` reads the selected table entries in one batch and their
+compressed samples in another. It uses the same decoder and output limits as
+`ThumbnailIndex`. Keep the reader on the same immutable file. Fall back to
+`ThumbnailIndex` for exact frames, a missing sparse index, or `Ok(false)`
+before any frame has been emitted. Propagate cancellation and decode errors.
+
 ## Native backend validation
 
 Run the native suite on its matching operating system:
