@@ -485,10 +485,13 @@ pub(in crate::format::mp4) fn sync_sample_times(
 /// zero offset and every sample lands earlier than authored, by the length of
 /// the empty edit; modelling the idiom is left to a separate change.
 pub fn track_presentation_offset(trak: &[u8]) -> i64 {
-   trak
-      .nav(&[*b"edts", *b"elst"])
-      .and_then(parse_elst_media_time)
-      .unwrap_or(0)
+   first_edit_offset(trak).unwrap_or(0)
+}
+
+/// A complete first edts rules out later edits even when its offset defaults to zero.
+pub(in crate::format::mp4) fn first_edit_offset(trak: &[u8]) -> Option<i64> {
+   let elst = trak.nav(&[*b"edts"])?.nav(&[*b"elst"]);
+   Some(elst.and_then(parse_elst_media_time).unwrap_or(0))
 }
 
 /// Reads the media time of an edit list, or `None` when the list is not a
@@ -555,12 +558,22 @@ pub fn stts_duration_ticks(stts: &[u8]) -> Option<u64> {
 /// Average FPS as a reduced numerator/denominator, sharing table validation
 /// and accumulation with the sample count and duration helpers.
 pub(in crate::format::mp4) fn stts_frame_rate(stts: &[u8], timescale: u32) -> Option<(u64, u64)> {
-   if timescale == 0 || *stts.first()? != 0 {
+   if *stts.first()? != 0 {
       return None;
    }
-   let samples = stts_sample_count(stts)?;
-   let ticks = stts_duration_ticks(stts)?;
-   if samples == 0 || ticks == 0 {
+   average_frame_rate(
+      stts_sample_count(stts)?,
+      stts_duration_ticks(stts)?,
+      timescale,
+   )
+}
+
+pub(in crate::format::mp4) fn average_frame_rate(
+   samples: u32,
+   ticks: u64,
+   timescale: u32,
+) -> Option<(u64, u64)> {
+   if timescale == 0 || samples == 0 || ticks == 0 {
       return None;
    }
    // Both factors are u32, so the product fits u64 without rounding.

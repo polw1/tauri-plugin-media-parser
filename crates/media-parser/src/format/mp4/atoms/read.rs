@@ -64,8 +64,14 @@ pub(super) fn read_box_header(data: &[u8]) -> Result<BoxHeader, BoxHeaderError> 
    })
 }
 
+/// The header must fit in the prefix and the declared box must fit in its parent.
+#[cfg(h264_backend)]
+fn prefix_header(prefix: &[u8], start: u64, end: u64) -> Option<BoxHeader> {
+   let header = read_box_header(prefix.get(usize::try_from(start).ok()?..)?).ok()?;
+   (start.checked_add(header.total_size)? <= end).then_some(header)
+}
+
 /// Locates a child payload even when the prefix ends inside that child.
-/// The complete box must fit its declared parent.
 #[cfg(h264_backend)]
 pub(in crate::format::mp4) fn prefix_payload(
    prefix: &[u8],
@@ -74,17 +80,33 @@ pub(in crate::format::mp4) fn prefix_payload(
 ) -> Option<std::ops::Range<u64>> {
    let mut offset = parent.start;
    while offset < parent.end {
-      let header = read_box_header(prefix.get(usize::try_from(offset).ok()?..)?).ok()?;
-      let end = offset.checked_add(header.total_size)?;
-      if end > parent.end {
-         return None;
-      }
+      let header = prefix_header(prefix, offset, parent.end)?;
+      let end = offset + header.total_size;
       if &header.fourcc == kind {
          return Some(offset + header.header_len as u64..end);
       }
       offset = end;
    }
    None
+}
+
+/// Check every direct sibling after mdia using only headers available in the prefix.
+#[cfg(h264_backend)]
+pub(in crate::format::mp4) fn tail_rules_out_edits(
+   prefix: &[u8],
+   mut start: u64,
+   end: u64,
+) -> bool {
+   while start < end {
+      let Some(header) = prefix_header(prefix, start, end) else {
+         return false;
+      };
+      if header.fourcc == *b"edts" {
+         return false;
+      }
+      start += header.total_size;
+   }
+   start == end
 }
 
 /// Reads a box at any offset.

@@ -1,19 +1,18 @@
 //! Indexed keyframe reads for fast-start files with one sample per chunk.
 
 use super::{
-   DecodeJob, ExactTarget, Gop, ThumbnailOptions, VideoTrack, decode_jobs_each, extraction_permit,
-   parse_avc_descriptions,
+   DecodeJob, ExactTarget, ThumbnailOptions, VideoTrack, decode_jobs_each, extraction_permit,
+   parse_avc_descriptions, plan_keyframes,
 };
-use crate::decoders::h264::{AvcConfig, FrameToken};
+use crate::decoders::h264::AvcConfig;
 use crate::format::mp4::atoms::{
-   Mp4Nav, duration_to_ticks, parse_hdlr, parse_mdhd, parse_stsc, parse_stss, parse_tkhd,
-   prefix_payload, stts_duration_ticks, stts_frame_rate, stts_sample_count, sync_sample_times,
-   ticks_to_duration, track_presentation_offset,
+   Mp4Nav, average_frame_rate, duration_to_ticks, first_edit_offset, parse_hdlr, parse_mdhd,
+   parse_stsc, parse_stss, parse_tkhd, prefix_payload, stts_duration_ticks, stts_sample_count,
+   sync_sample_times, tail_rules_out_edits, ticks_to_duration,
 };
 use crate::format::mp4::sample_io::SampleData;
 use crate::helpers::read_u32_be;
 use crate::{Frame, MediaParserError, Result, StreamReader};
-use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +38,12 @@ impl SparseKeyframeIndex {
    /// the prefix does not contain the required metadata or the layout needs
    /// the full index. The source must remain unchanged for all later reads.
    pub fn from_prefix(prefix: &[u8], size: u64) -> Option<Self> {
+      Self::probe_prefix(prefix, size)?.2
+   }
+
+   /// Returns the track duration, average frame rate, and optional keyframe index.
+   /// A missing index with valid track metadata requires the full index for extraction.
+   pub fn probe_prefix(prefix: &[u8], size: u64) -> Option<(Duration, (u64, u64), Option<Self>)> {
       let moov = prefix_payload(prefix, 0..size, b"moov")?;
       let available = |range: Range<u64>| {
          let start = usize::try_from(range.start).ok()?;
@@ -46,14 +51,19 @@ impl SparseKeyframeIndex {
          prefix.get(start..end.min(prefix.len()))
       };
       let mut next = moov.start;
-      let (track, mdia) = loop {
+      let (trak, mdia) = loop {
          let trak = prefix_payload(prefix, next..moov.end, b"trak")?;
          let mdia = prefix_payload(prefix, trak.clone(), b"mdia")?;
          if parse_hdlr(available(mdia.clone())?.nav(&[*b"hdlr"])?)? == *b"vide" {
-            break (available(trak)?, mdia);
+            break (trak, mdia);
          }
          next = trak.end;
       };
+      let track = available(trak.clone())?;
+      let edit = first_edit_offset(track);
+      let needs_full_edit_list = trak.end > prefix.len() as u64
+         && edit.is_none()
+         && !tail_rules_out_edits(prefix, mdia.end, trak.end);
       let minf = prefix_payload(prefix, mdia.clone(), b"minf")?;
       let stbl = prefix_payload(prefix, minf, b"stbl")?;
       let stsz = prefix_payload(prefix, stbl.clone(), b"stsz")?;
@@ -67,12 +77,11 @@ impl SparseKeyframeIndex {
       let count = stts_sample_count(stts)?;
       let table_bytes = 4 * u64::from(count);
       let duration = stts_duration_ticks(stts)?;
+      let frame_rate = average_frame_rate(count, duration, mdhd.timescale)?;
       // The last two children must be parallel stsz and stco tables. Check
       // the remote stco header together with the selected table entries.
-      if track_presentation_offset(track) != 0
-         || mdhd.timescale == 0
+      if edit.unwrap_or(0) != 0
          || mdhd.duration != duration
-         || duration == 0
          || read_u32_be(stts, 0)? != 0
          || tables.nav(&[*b"ctts"]).is_some()
          || chunks.len() != 1
@@ -92,7 +101,7 @@ impl SparseKeyframeIndex {
          return None;
       }
       let config = descriptions.pop()??;
-      Some(Self {
+      let index = Self {
          track: VideoTrack {
             id: parse_tkhd(track.nav(&[*b"tkhd"])?)?.id,
             timescale: mdhd.timescale,
@@ -102,11 +111,16 @@ impl SparseKeyframeIndex {
          config,
          sync: sync_sample_times(stts, &sync)?,
          count,
-         frame_rate: stts_frame_rate(stts, mdhd.timescale)?,
+         frame_rate,
          sizes: stsz.start + 12,
          stco: stsz.end,
          media: moov.end..size,
-      })
+      };
+
+      // The full index uses the first stco. The partial index uses the one after stsz.
+      let use_sparse =
+         !needs_full_edit_list && prefix_payload(prefix, stbl.start..stsz.start, b"stco").is_none();
+      Some((index.duration(), frame_rate, use_sparse.then_some(index)))
    }
 
    /// Duration of the indexed track.
@@ -196,24 +210,15 @@ impl SparseKeyframeIndex {
       if timestamps.len() > 64 {
          return Ok(false);
       }
-      let mut counts = BTreeMap::new();
       let mut targets = Vec::with_capacity(timestamps.len());
       for &time in timestamps {
          let Some((sample, presentation_tick)) = self.sample(time) else {
             return Ok(false);
          };
-         *counts.entry(sample).or_insert(0) += 1;
-         targets.push(ExactTarget {
-            gop: Gop {
-               start_sample: sample,
-               end_sample: sample,
-            },
-            sample_index: sample,
-            presentation_tick,
-            token: FrameToken::new(0),
-         });
+         targets.push(ExactTarget::keyframe(sample, presentation_tick));
       }
-      let samples: Vec<_> = counts.keys().copied().collect();
+      let plans = plan_keyframes(&targets)?;
+      let samples: Vec<_> = plans.iter().map(|plan| plan.gop.start_sample).collect();
       let permit = extraction_permit().await;
       if stop.load(Ordering::Relaxed) {
          return Err(MediaParserError::Cancelled);
@@ -243,18 +248,13 @@ impl SparseKeyframeIndex {
       {
          return Ok(false);
       }
-      let jobs = counts
+      let jobs = plans
          .into_iter()
          .zip(data)
-         .map(|((sample, count), bytes)| DecodeJob {
-            gop: Gop {
-               start_sample: sample,
-               end_sample: sample,
-            },
+         .map(|(plan, bytes)| DecodeJob {
+            plan,
             avc_config: Arc::clone(&self.config),
             samples: vec![SampleData::whole(bytes)],
-            tokens: vec![FrameToken::new(0)],
-            wanted: vec![(FrameToken::new(0), count)],
          })
          .collect();
       decode_jobs_each(self.track, targets, (permit, jobs), options, stop, on_frame).await?;
@@ -263,7 +263,9 @@ impl SparseKeyframeIndex {
 }
 #[cfg(test)]
 mod tests {
+   use super::super::ThumbnailIndex;
    use super::*;
+   use crate::decoders::h264::FrameToken;
    use crate::format::mp4::atoms::{Mp4Nav, read_box};
    use rstest::rstest;
    use std::time::Duration;
@@ -283,37 +285,66 @@ mod tests {
       )
    }
 
-   // The sample size and offset tables extend well beyond the prefix.
-   fn file() -> Vec<u8> {
-      fixture(false, &[0, 1, 8192, 40])
+   const FIXTURE_SAMPLE_COUNT: u32 = 8192;
+   const TIMING: &[u32] = &[0, 1, FIXTURE_SAMPLE_COUNT, 40];
+
+   fn moov(bytes: &[u8]) -> &[u8] {
+      &bytes[..read_box(bytes, 0).unwrap().total_size]
    }
 
-   fn fixture(audio_first: bool, timing: &[u32]) -> Vec<u8> {
-      const COUNT: u32 = 8192;
+   fn full_index(bytes: &[u8]) -> ThumbnailIndex {
+      ThumbnailIndex::from_moov(moov(bytes), 0).unwrap()
+   }
+
+   fn first_keyframe(index: &ThumbnailIndex) -> u32 {
+      let (targets, _) = index.keyframe_plans(&[Duration::ZERO]).unwrap();
+      targets[0].sample_index
+   }
+
+   fn partial_index(bytes: &[u8], end: usize) -> Option<SparseKeyframeIndex> {
+      SparseKeyframeIndex::probe_prefix(&bytes[..end], bytes.len() as u64)
+         .unwrap()
+         .2
+   }
+
+   // The sample size and offset tables extend well beyond the prefix.
+   fn file() -> Vec<u8> {
+      fixture_with(false, TIMING, &[], &[])
+   }
+
+   fn fixture_with(
+      audio_first: bool,
+      timing: &[u32],
+      extra_tables: &[Vec<u8>],
+      track_suffix: &[u8],
+   ) -> Vec<u8> {
+      let count = FIXTURE_SAMPLE_COUNT;
       let fixture = include_bytes!("../../../../tests/fixtures/bframes_video.mp4");
       let track = fixture.nav(&[*b"moov", *b"trak"]).unwrap();
       let mdia = track.nav(&[*b"mdia"]).unwrap();
       let stsd = mdia.nav(&[*b"minf", *b"stbl", *b"stsd"]).unwrap();
-      let mut sizes = vec![0, 0, COUNT];
-      sizes.resize(COUNT as usize + 3, 10);
-      let mut offsets = vec![0, COUNT];
-      offsets.extend((0..COUNT).map(|i| 100_000 + 10 * i));
-      let stbl = mp4_box(
-         b"stbl",
-         &[
-            mp4_box(b"stsd", stsd),
-            table(b"stts", timing),
-            table(b"stss", &[0, 3, 1, 26, 5001]),
-            table(b"stsc", &[0, 1, 1, 1, 1]),
-            table(b"stsz", &sizes),
-            table(b"stco", &offsets),
-         ]
-         .concat(),
-      );
+      let mut sizes = vec![0, 0, count];
+      sizes.resize(count as usize + 3, 10);
+      let extra_bytes = extra_tables.iter().map(Vec::len).sum::<usize>() + track_suffix.len();
+      let data_start = 100_000 + u32::try_from(extra_bytes).unwrap();
+      let mut offsets = vec![0, count];
+      offsets.extend((0..count).map(|i| data_start + 10 * i));
+      let mut boxes = vec![
+         mp4_box(b"stsd", stsd),
+         table(b"stts", timing),
+         table(b"stss", &[0, 3, 1, 26, 5001]),
+      ];
+      boxes.extend_from_slice(extra_tables);
+      boxes.extend([
+         table(b"stsc", &[0, 1, 1, 1, 1]),
+         table(b"stsz", &sizes),
+         table(b"stco", &offsets),
+      ]);
+      let stbl = mp4_box(b"stbl", &boxes.concat());
       let media = mp4_box(
          b"mdia",
          &[
-            table(b"mdhd", &[0, 0, 0, 1000, COUNT * 40, 0]),
+            table(b"mdhd", &[0, 0, 0, 1000, count * 40, 0]),
             mp4_box(b"hdlr", mdia.nav(&[*b"hdlr"]).unwrap()),
             mp4_box(b"minf", &stbl),
          ]
@@ -329,34 +360,57 @@ mod tests {
             &mp4_box(b"mdia", &mp4_box(b"hdlr", &handler)),
          ));
       }
-      tracks.extend(mp4_box(b"trak", &[tkhd, media].concat()));
+      tracks.extend(mp4_box(
+         b"trak",
+         &[tkhd.as_slice(), media.as_slice(), track_suffix].concat(),
+      ));
       let mut bytes = mp4_box(b"moov", &tracks);
       assert_eq!(read_box(&bytes, 0).unwrap().total_size, bytes.len());
-      bytes.resize(200_000, 0);
+      bytes.resize((data_start + 100_000) as usize, 0);
       bytes
    }
 
-   #[test]
-   fn sparse_ranges_select_the_same_sync_samples_as_the_full_index() {
-      let bytes = file();
-      let full = super::super::ThumbnailIndex::from_moov(
-         &bytes[..read_box(&bytes, 0).unwrap().total_size],
-         0,
-      )
-      .unwrap();
+   #[rstest]
+   #[case::fixed(false, TIMING, &[201000, 1000, 0, 999, 2000], [2, 2, 1])]
+   #[case::variable_after_audio(true, &[0, 3, 25, 50, 25, 30, 8142, 40],
+      &[0, 999, 1000, 1249, 1250, 200000, 327679], [4, 1, 2])]
+   fn sparse_and_full_indexes_select_the_same_keyframes(
+      #[case] audio_first: bool,
+      #[case] timing: &[u32],
+      #[case] times_ms: &[u64],
+      #[case] counts: [usize; 3],
+   ) {
+      let bytes = fixture_with(audio_first, timing, &[], &[]);
       let sparse = SparseKeyframeIndex::from_prefix(&bytes[..16384], bytes.len() as u64).unwrap();
       assert_eq!(sparse.duration(), Duration::from_millis(327680));
       assert_eq!(sparse.frame_rate(), (25, 1));
-      let times = [201000, 1000, 0, 999, 2000].map(Duration::from_millis);
-      let (targets, _) = full.keyframe_plans(&times).unwrap();
-      let samples = times.map(|t| sparse.sample(t).unwrap());
-      assert_eq!(
-         samples.to_vec(),
-         targets
-            .iter()
-            .map(|t| (t.sample_index, t.presentation_tick))
-            .collect::<Vec<_>>()
-      );
+      let times: Vec<_> = times_ms
+         .iter()
+         .copied()
+         .map(Duration::from_millis)
+         .collect();
+      let (targets, plans) = full_index(&bytes).keyframe_plans(&times).unwrap();
+      assert_eq!(targets.len(), times.len());
+      for (time, target) in times.into_iter().zip(targets) {
+         assert_eq!(
+            sparse.sample(time),
+            Some((target.sample_index, target.presentation_tick))
+         );
+      }
+      assert_eq!(plans.len(), counts.len());
+      for (plan, (sample, count)) in plans.iter().zip([1, 26, 5001].into_iter().zip(counts)) {
+         assert_eq!(
+            (plan.gop.start_sample, plan.gop.end_sample),
+            (sample, sample)
+         );
+         assert_eq!(plan.wanted, [(FrameToken::new(0), count)]);
+      }
+   }
+
+   #[test]
+   fn sparse_ranges_validate_sizes_and_offsets() {
+      let bytes = file();
+      let sparse = SparseKeyframeIndex::from_prefix(&bytes[..16384], bytes.len() as u64).unwrap();
       let unique = [1, 26, 5001];
       let ranges = sparse.table_ranges(&unique);
       assert!(ranges.iter().map(|r| r.end - r.start).sum::<u64>() <= 40);
@@ -373,31 +427,228 @@ mod tests {
       assert!(sparse.sample_ranges(&[], &unique).is_none());
    }
 
-   #[test]
-   fn sparse_index_follows_variable_sample_times_after_an_audio_track() {
-      let bytes = fixture(true, &[0, 3, 25, 50, 25, 30, 8142, 40]);
-      let full = super::super::ThumbnailIndex::from_moov(
-         &bytes[..read_box(&bytes, 0).unwrap().total_size],
-         0,
+   fn earlier_stco() -> Vec<u8> {
+      let mut offsets = vec![0, FIXTURE_SAMPLE_COUNT];
+      offsets.extend((0..FIXTURE_SAMPLE_COUNT).map(|i| 110_000 + 10 * i));
+      table(b"stco", &offsets)
+   }
+
+   fn edit_list(media_time: u32) -> Vec<u8> {
+      mp4_box(
+         b"edts",
+         &table(b"elst", &[0, 1, 1000, media_time, 0x0001_0000]),
       )
-      .unwrap();
-      let sparse = SparseKeyframeIndex::from_prefix(&bytes[..16384], bytes.len() as u64).unwrap();
-      let times = [0, 999, 1000, 1249, 1250, 200000, 327679].map(Duration::from_millis);
-      let (targets, _) = full.keyframe_plans(&times).unwrap();
+   }
+
+   #[rstest]
+   #[case::hidden_edit(true, false, 26)]
+   #[case::earlier_stco(false, true, 1)]
+   #[case::both(true, true, 26)]
+   fn keeps_track_metadata_when_the_full_index_is_required(
+      #[case] hidden_edit: bool,
+      #[case] duplicate_stco: bool,
+      #[case] expected_sample: u32,
+   ) {
+      let suffix = if hidden_edit {
+         edit_list(1000)
+      } else {
+         Vec::new()
+      };
+      let tables = duplicate_stco
+         .then(earlier_stco)
+         .into_iter()
+         .collect::<Vec<_>>();
+      let bytes = fixture_with(false, TIMING, &tables, &suffix);
+      let prefix = &bytes[..48 * 1024];
+      let (duration, rate, sparse) =
+         SparseKeyframeIndex::probe_prefix(prefix, bytes.len() as u64).unwrap();
+      assert_eq!(duration, Duration::from_millis(327680));
+      assert_eq!(rate, (25, 1));
+      assert!(sparse.is_none());
+      assert!(SparseKeyframeIndex::from_prefix(prefix, bytes.len() as u64).is_none());
+
+      if hidden_edit {
+         assert!(SparseKeyframeIndex::probe_prefix(moov(&bytes), bytes.len() as u64).is_none());
+      }
+      let full = full_index(&bytes);
+      assert_eq!(first_keyframe(&full), expected_sample);
+      if duplicate_stco {
+         assert_eq!(full.tables.chunk_offsets[0], 110_000);
+      }
+   }
+
+   #[rstest]
+   #[case::zero_offset(edit_list(0))]
+   #[case::empty(mp4_box(b"edts", &[]))]
+   #[case::incomplete_child(mp4_box(b"edts", &[0, 0, 0, 16, b'e', b'l', b's', b't']))]
+   fn only_the_first_complete_edit_box_matters(#[case] first: Vec<u8>) {
+      let second = edit_list(1000);
+      let suffix = [first, second.clone()].concat();
+      let bytes = fixture_with(false, TIMING, &[], &suffix);
+      let size = bytes.len() as u64;
+      let end = moov(&bytes).len();
+      let cut = end - second.len();
+      let probe = |n| SparseKeyframeIndex::probe_prefix(&bytes[..n], size).unwrap();
+
+      let (duration, rate, sparse) = probe(cut - 1);
+      assert!(sparse.is_none());
+      let partial = probe(cut).2.unwrap();
+      assert_eq!((partial.duration(), partial.frame_rate()), (duration, rate));
+      let full = full_index(&bytes);
+      assert_eq!(full.track.presentation_offset, 0);
       assert_eq!(
-         times.map(|t| sparse.sample(t).unwrap()).to_vec(),
-         targets
-            .iter()
-            .map(|t| (t.sample_index, t.presentation_tick))
-            .collect::<Vec<_>>()
+         partial.track.presentation_offset,
+         full.track.presentation_offset
+      );
+      assert_eq!(
+         partial.sample(Duration::ZERO).unwrap().0,
+         first_keyframe(&full)
       );
    }
 
    #[rstest]
-   #[case::multiple_samples(b"stsc", 16, 2)]
-   #[case::truncated_timing(b"stts", 8, 2)]
-   #[case::out_of_bounds_sync_sample(b"stss", 20, 8193)]
-   #[case::bad_sample_count(b"stsz", 12, 1)]
+   #[case::free(b"free")]
+   #[case::skip(b"skip")]
+   #[case::user_data(b"udta")]
+   #[case::unknown(b"zzzz")]
+   fn a_terminal_sibling_rules_out_a_hidden_edit(
+      #[case] kind: &[u8; 4],
+      #[values(false, true)] extended: bool,
+   ) {
+      // An edit nested inside a different box is not an edit of this track.
+      let edit = edit_list(1000);
+      let suffix = if extended {
+         let total = (16 + edit.len() as u64).to_be_bytes();
+         [&1u32.to_be_bytes()[..], kind, &total, &edit].concat()
+      } else {
+         mp4_box(kind, &edit)
+      };
+      let bytes = fixture_with(false, TIMING, &[], &suffix);
+      let end = moov(&bytes).len();
+      let cut = end - edit.len();
+      let probe = |n| SparseKeyframeIndex::probe_prefix(&bytes[..n], bytes.len() as u64).unwrap();
+      assert!(probe(cut - 1).2.is_none());
+      let (duration, rate, partial) = probe(cut);
+      assert_eq!(duration, Duration::from_millis(327680));
+      assert_eq!(rate, (25, 1));
+      assert_eq!(first_keyframe(&full_index(&bytes)), 1);
+      assert_eq!(partial.unwrap().sample(Duration::ZERO).unwrap().0, 1);
+
+      let conflict = fixture_with(false, TIMING, &[earlier_stco()], &suffix);
+      let cut = moov(&conflict).len() - edit.len();
+      assert!(partial_index(&conflict, cut).is_none());
+   }
+
+   #[rstest]
+   #[case::terminal_edit(Vec::new())]
+   #[case::room_for_edit(mp4_box(b"free", &[0; 32]))]
+   fn a_direct_edit_still_requires_the_full_index(#[case] preceding: Vec<u8>) {
+      let suffix = [preceding, edit_list(1000)].concat();
+      let bytes = fixture_with(false, TIMING, &[], &suffix);
+      let end = moov(&bytes).len();
+      let cut = end - suffix.len() + 8;
+      let probe = |n| SparseKeyframeIndex::probe_prefix(&bytes[..n], bytes.len() as u64);
+      assert!(probe(cut).unwrap().2.is_none());
+      assert!(probe(end - 1).unwrap().2.is_none());
+      assert!(probe(end).is_none());
+      assert_eq!(first_keyframe(&full_index(&bytes)), 26);
+   }
+
+   #[rstest]
+   #[case::zero(0, false)]
+   #[case::too_small(7, false)]
+   #[case::overrun(41, false)]
+   #[case::invalid_extended(15, true)]
+   #[case::overflow(u64::MAX, true)]
+   fn an_invalid_tail_does_not_prove_the_absence_of_edits(
+      #[case] size: u64,
+      #[case] extended: bool,
+   ) {
+      let mut suffix = mp4_box(b"free", &[0; 32]);
+      if extended {
+         suffix[..4].copy_from_slice(&1u32.to_be_bytes());
+         suffix[8..16].copy_from_slice(&size.to_be_bytes());
+      } else {
+         suffix[..4].copy_from_slice(&u32::try_from(size).unwrap().to_be_bytes());
+      }
+      let bytes = fixture_with(false, TIMING, &[], &suffix);
+      let cut = moov(&bytes).len() - suffix.len() + 16;
+      assert!(partial_index(&bytes, cut).is_none());
+   }
+
+   #[rstest]
+   #[case::two_boxes(mp4_box(b"free", &[]))]
+   #[case::three_boxes([mp4_box(b"free", &[]), mp4_box(b"skip", &[])].concat())]
+   fn every_trailing_header_must_rule_out_an_edit(#[case] preceding: Vec<u8>) {
+      let suffix = [preceding, mp4_box(b"free", &[0; 32])].concat();
+      let mut bytes = fixture_with(false, TIMING, &[], &suffix);
+      let cut = moov(&bytes).len() - 32;
+      assert!(partial_index(&bytes, cut - 1).is_none());
+      assert!(partial_index(&bytes, cut).is_some());
+
+      bytes[cut - 8..cut - 4].fill(0);
+      assert!(partial_index(&bytes, cut).is_none());
+   }
+
+   #[test]
+   fn needs_the_full_index_if_the_first_edit_may_be_hidden() {
+      let bytes = fixture_with(false, TIMING, &[], &mp4_box(b"free", &[]));
+      assert!(partial_index(&bytes, 16 * 1024).is_none());
+      assert!(SparseKeyframeIndex::from_prefix(moov(&bytes), bytes.len() as u64).is_some());
+   }
+
+   #[test]
+   fn uses_the_stco_after_sizes_even_with_an_earlier_co64() {
+      let mut offsets = vec![0, FIXTURE_SAMPLE_COUNT];
+      offsets.extend((0..FIXTURE_SAMPLE_COUNT).flat_map(|i| [0, 170_000 + 10 * i]));
+      let co64 = table(b"co64", &offsets);
+      let expected_start = 100_000 + co64.len() as u64;
+      let bytes = fixture_with(false, TIMING, &[co64], &[]);
+      let sparse =
+         SparseKeyframeIndex::from_prefix(&bytes[..68 * 1024], bytes.len() as u64).unwrap();
+      let parts: Vec<_> = sparse
+         .table_ranges(&[1])
+         .into_iter()
+         .map(|range| bytes[range.start as usize..range.end as usize].to_vec())
+         .collect();
+      let ranges = sparse.sample_ranges(&parts, &[1]).unwrap();
+      assert_eq!(ranges.len(), 1);
+      assert_eq!(ranges[0], expected_start..expected_start + 10);
+   }
+
+   #[rstest]
+   #[case::ctts(Some(table(b"ctts", &[0, 1, FIXTURE_SAMPLE_COUNT, 0])))]
+   #[case::multiple_chunk_mappings(Some(table(b"stsc", &[0, 2, 1, 1, 1, 2, 1, 1])))]
+   #[case::missing_track_header(None)]
+   fn a_new_fallback_does_not_skip_existing_validation(
+      #[case] table_override: Option<Vec<u8>>,
+      #[values(false, true)] hidden_edit: bool,
+   ) {
+      let mut tables = (!hidden_edit)
+         .then(earlier_stco)
+         .into_iter()
+         .collect::<Vec<_>>();
+      let suffix = if hidden_edit {
+         edit_list(1000)
+      } else {
+         Vec::new()
+      };
+      if let Some(extra) = &table_override {
+         tables.insert(0, extra.clone());
+      }
+      let mut bytes = fixture_with(false, TIMING, &tables, &suffix);
+      if table_override.is_none() {
+         let start = bytes.windows(4).position(|kind| kind == b"tkhd").unwrap();
+         bytes[start..start + 4].copy_from_slice(b"free");
+      }
+      assert!(SparseKeyframeIndex::probe_prefix(&bytes[..48 * 1024], bytes.len() as u64).is_none());
+   }
+
+   #[rstest]
+   #[case::multiple_samples(b"stsc", 20, 2)]
+   #[case::truncated_timing(b"stts", 12, 2)]
+   #[case::out_of_bounds_sync_sample(b"stss", 24, FIXTURE_SAMPLE_COUNT + 1)]
+   #[case::bad_sample_count(b"stsz", 16, 1)]
    #[case::bad_size(b"stbl", 0, u32::MAX)]
    fn sparse_index_declines_unsupported_tables(
       #[case] name: &[u8; 4],
@@ -405,8 +656,10 @@ mod tests {
       #[case] value: u32,
    ) {
       let mut bytes = file();
-      let i = bytes.windows(4).position(|k| k == name).unwrap() + offset;
+      let tag = bytes.windows(4).position(|k| k == name).unwrap();
+      let i = tag - 4 + offset;
       bytes[i..i + 4].copy_from_slice(&value.to_be_bytes());
+      assert_eq!(&bytes[tag..tag + 4], name);
       assert!(SparseKeyframeIndex::from_prefix(&bytes[..16384], bytes.len() as u64).is_none());
    }
 
