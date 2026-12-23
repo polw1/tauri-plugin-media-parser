@@ -59,6 +59,14 @@ pub(super) struct SampleData {
 }
 
 impl SampleData {
+   #[cfg(h264_backend)]
+   pub(super) fn whole(bytes: Vec<u8>) -> Self {
+      Self {
+         range: 0..bytes.len(),
+         bytes: shared_region(bytes),
+      }
+   }
+
    pub(super) fn as_slice(&self) -> &[u8] {
       &self.bytes[self.range.clone()]
    }

@@ -160,15 +160,10 @@ pub struct SampleSelection {
 const MAX_PRESENTATION_TIMELINE_BYTES: usize = 128 * 1024 * 1024;
 
 #[cfg(any(test, h264_backend))]
-fn presentation_timeline_sample_count_fits(sample_count: usize) -> bool {
-   let Some(bytes_per_sample) = std::mem::size_of::<i128>().checked_add(std::mem::size_of::<u32>())
-   else {
-      return false;
-   };
-   sample_count != 0
-      && sample_count
-         .checked_mul(bytes_per_sample)
-         .is_some_and(|bytes| bytes <= MAX_PRESENTATION_TIMELINE_BYTES)
+// Both timelines hold one u32 sample index alongside each timing entry during construction.
+fn timeline_sample_count_fits<T>(sample_count: usize) -> bool {
+   let bytes_per_sample = size_of::<T>() + size_of::<u32>();
+   sample_count != 0 && sample_count <= MAX_PRESENTATION_TIMELINE_BYTES / bytes_per_sample
 }
 
 /// Reusable presentation timestamps for a validated MP4 video sample table.
@@ -190,7 +185,7 @@ impl PresentationTimeline {
       sample_count: u32,
    ) -> Option<Self> {
       let sample_count = usize::try_from(sample_count).ok()?;
-      if !presentation_timeline_sample_count_fits(sample_count)
+      if !timeline_sample_count_fits::<i128>(sample_count)
          || composition_offsets
             .is_some_and(|offsets| offsets.iter().any(|entry| entry.sample_count == 0))
       {
@@ -440,6 +435,39 @@ impl<'a> TimingWalker<'a> {
    }
 }
 
+/// Presentation times for just the sync samples of a track in decode order.
+#[cfg(h264_backend)]
+pub(in crate::format::mp4) fn sync_sample_times(
+   stts: &[u8],
+   stss: &[u8],
+) -> Option<Vec<(u32, u64)>> {
+   if !timeline_sample_count_fits::<(u32, u64)>(table_entries(stss, 4)?) {
+      return None;
+   }
+   let sync = super::samples::parse_stss(stss)?;
+   if sync.first() != Some(&1) {
+      return None;
+   }
+   let mut walker = TimingWalker::new(stts, None)?;
+   let mut times = Vec::new();
+   times.try_reserve_exact(sync.len()).ok()?;
+   loop {
+      match walker.next_segment() {
+         TimingStep::Segment(segment) => {
+            while let Some(&sample) = sync.get(times.len()) {
+               if sample >= walker.sample_index {
+                  break;
+               }
+               let offset = u64::from(sample.checked_sub(segment.first_sample)?);
+               times.push((sample, segment.decode_tick + offset * segment.sample_delta));
+            }
+         }
+         TimingStep::Exhausted => return (times.len() == sync.len()).then_some(times),
+         TimingStep::Invalid => return None,
+      }
+   }
+}
+
 /// Resolves the presentation offset an `edts`/`elst` applies to a track,
 /// degrading to none for edit lists this parser does not model.
 ///
@@ -460,10 +488,13 @@ impl<'a> TimingWalker<'a> {
 /// zero offset and every sample lands earlier than authored, by the length of
 /// the empty edit; modelling the idiom is left to a separate change.
 pub fn track_presentation_offset(trak: &[u8]) -> i64 {
-   trak
-      .nav(&[*b"edts", *b"elst"])
-      .and_then(parse_elst_media_time)
-      .unwrap_or(0)
+   first_edit_offset(trak).unwrap_or(0)
+}
+
+/// A complete first edts rules out later edits even when its offset defaults to zero.
+pub(in crate::format::mp4) fn first_edit_offset(trak: &[u8]) -> Option<i64> {
+   let elst = trak.nav(&[*b"edts"])?.nav(&[*b"elst"]);
+   Some(elst.and_then(parse_elst_media_time).unwrap_or(0))
 }
 
 /// Reads the media time of an edit list, or `None` when the list is not a
@@ -530,12 +561,22 @@ pub fn stts_duration_ticks(stts: &[u8]) -> Option<u64> {
 /// Average FPS as a reduced numerator/denominator, sharing table validation
 /// and accumulation with the sample count and duration helpers.
 pub(in crate::format::mp4) fn stts_frame_rate(stts: &[u8], timescale: u32) -> Option<(u64, u64)> {
-   if timescale == 0 || *stts.first()? != 0 {
+   if *stts.first()? != 0 {
       return None;
    }
-   let samples = stts_sample_count(stts)?;
-   let ticks = stts_duration_ticks(stts)?;
-   if samples == 0 || ticks == 0 {
+   average_frame_rate(
+      stts_sample_count(stts)?,
+      stts_duration_ticks(stts)?,
+      timescale,
+   )
+}
+
+pub(in crate::format::mp4) fn average_frame_rate(
+   samples: u32,
+   ticks: u64,
+   timescale: u32,
+) -> Option<(u64, u64)> {
+   if timescale == 0 || samples == 0 || ticks == 0 {
       return None;
    }
    // Both factors are u32, so the product fits u64 without rounding.
@@ -891,6 +932,13 @@ mod tests {
       assert!(PresentationTimeline::new(&stts(2, u32::MAX), None, 0, 2).is_some());
    }
 
+   #[test]
+   fn sparse_timeline_budget_includes_temporary_sync_samples() {
+      let limit = MAX_PRESENTATION_TIMELINE_BYTES / (size_of::<u32>() + size_of::<(u32, u64)>());
+      assert!(timeline_sample_count_fits::<(u32, u64)>(limit));
+      assert!(!timeline_sample_count_fits::<(u32, u64)>(limit + 1));
+   }
+
    fn max_presentation_timeline_samples() -> usize {
       let bytes_per_sample = std::mem::size_of::<i128>() + std::mem::size_of::<u32>();
       MAX_PRESENTATION_TIMELINE_BYTES / bytes_per_sample
@@ -904,7 +952,7 @@ mod tests {
       #[case] sample_count: usize,
       #[case] fits: bool,
    ) {
-      assert_eq!(presentation_timeline_sample_count_fits(sample_count), fits);
+      assert_eq!(timeline_sample_count_fits::<i128>(sample_count), fits);
    }
 
    #[rstest]

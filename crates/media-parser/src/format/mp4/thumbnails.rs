@@ -1,5 +1,6 @@
 //! MP4 thumbnail extraction from H.264 video tracks.
 
+mod sparse;
 use super::INDEX_BUILD_PERMITS;
 use super::atoms::{
    CompositionOffset, Mp4Nav, PresentationTimeline, SampleSizes, StscEntry, duration_to_ticks,
@@ -19,6 +20,7 @@ use crate::decoders::h264::{
 use crate::errors::{MediaParserError, Result};
 use crate::stream::StreamReader;
 use crate::types::{Frame, PixelFormat};
+pub use sparse::SparseKeyframeIndex;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, atomic::AtomicBool};
 use std::time::Duration;
@@ -108,15 +110,26 @@ struct ExactTarget {
    token: FrameToken,
 }
 
-/// One decode unit: the samples of a single GOP plus the presentation-order
-/// positions to keep as JPEG outputs.
+impl ExactTarget {
+   fn keyframe(sample_index: u32, presentation_tick: u64) -> Self {
+      Self {
+         gop: Gop {
+            start_sample: sample_index,
+            end_sample: sample_index,
+         },
+         sample_index,
+         presentation_tick,
+         token: FrameToken::new(0),
+      }
+   }
+}
+
+/// A decode plan with its configuration and compressed samples.
 #[derive(Debug)]
 struct DecodeJob {
-   gop: Gop,
+   plan: JobPlan,
    avc_config: Arc<AvcConfig>,
    samples: Vec<SampleData>,
-   tokens: Vec<FrameToken>,
-   wanted: Vec<(FrameToken, usize)>,
 }
 
 /// A planned decode job: the truncated GOP plus the presentation-order
@@ -290,46 +303,10 @@ impl ThumbnailIndex {
       options: ThumbnailOptions,
       reserve_error: &'static str,
       stop: Arc<AtomicBool>,
-      mut on_frame: impl FnMut(&[usize], Frame) -> Result<()> + Send + 'static,
+      on_frame: impl FnMut(&[usize], Frame) -> Result<()> + Send + 'static,
    ) -> Result<()> {
       let (permit, jobs) = load_decode_jobs(reader, plans, &self.tables, reserve_error).await?;
-      let mut answers = HashMap::<(Gop, FrameToken), (u64, Vec<usize>)>::new();
-      for (index, target) in targets.iter().enumerate() {
-         answers
-            .entry((target.gop, target.token))
-            .or_insert_with(|| (target.presentation_tick, Vec::new()))
-            .1
-            .push(index);
-      }
-      let track = self.track;
-      spawn_decode_task(Arc::clone(&permit), move || {
-         let output_budget = OutputBudget::new(options.max_output_bytes);
-         let batches = decode_batches(&jobs);
-         // The pipeline only carries `DecodeError`; keep the caller's own error.
-         let mut consumer_error = None;
-         let decoded = decode_native_frame_batches_to_jpeg_each(
-            &batches,
-            options.quality,
-            options.size,
-            &output_budget,
-            &stop,
-            |batch, token, image| {
-               let (tick, indices) =
-                  answers.remove(&(jobs[batch].gop, token)).ok_or_else(|| {
-                     DecodeError::BackendContract("decoded an unrequested thumbnail".to_string())
-                  })?;
-               on_frame(&indices, frame_from_image(&track, tick, image)).map_err(|error| {
-                  consumer_error = Some(error);
-                  DecodeError::OutputLimit("thumbnail consumer stopped".to_string())
-               })
-            },
-         );
-         match consumer_error {
-            Some(error) => Err(error),
-            None => decoded.map_err(map_decode_error),
-         }
-      })
-      .await
+      decode_jobs_each(self.track, targets, (permit, jobs), options, stop, on_frame).await
    }
 
    /// Extracts the nearest preceding keyframe for each timestamp.
@@ -382,33 +359,7 @@ impl ThumbnailIndex {
          .copied()
          .map(|timestamp| keyframe_target(&self.track, &self.tables, &self.timeline, timestamp))
          .collect::<Result<Vec<_>>>()?;
-      let mut unique_samples = targets
-         .iter()
-         .map(|target| target.sample_index)
-         .collect::<Vec<_>>();
-      unique_samples.sort_unstable();
-      unique_samples.dedup();
-      let mut output_count_by_sample = HashMap::new();
-      for target in &targets {
-         *output_count_by_sample
-            .entry(target.sample_index)
-            .or_insert(0) += 1usize;
-      }
-
-      let mut plans = Vec::new();
-      plans.try_reserve(unique_samples.len()).map_err(|_| {
-         MediaParserError::InvalidFormat("too many thumbnail keyframes".to_string())
-      })?;
-      for sample_index in unique_samples {
-         plans.push(JobPlan {
-            gop: Gop {
-               start_sample: sample_index,
-               end_sample: sample_index,
-            },
-            tokens: vec![FrameToken::new(0)],
-            wanted: vec![(FrameToken::new(0), output_count_by_sample[&sample_index])],
-         });
-      }
+      let plans = plan_keyframes(&targets)?;
       Ok((targets, plans))
    }
 
@@ -432,6 +383,63 @@ impl ThumbnailIndex {
    }
 }
 
+async fn decode_jobs_each(
+   track: VideoTrack,
+   targets: Vec<ExactTarget>,
+   (permit, jobs): (Arc<OwnedSemaphorePermit>, Vec<DecodeJob>),
+   options: ThumbnailOptions,
+   stop: Arc<AtomicBool>,
+   mut on_frame: impl FnMut(&[usize], Frame) -> Result<()> + Send + 'static,
+) -> Result<()> {
+   let mut answers = HashMap::<(Gop, FrameToken), (u64, Vec<usize>)>::new();
+   for (index, target) in targets.iter().enumerate() {
+      answers
+         .entry((target.gop, target.token))
+         .or_insert_with(|| (target.presentation_tick, Vec::new()))
+         .1
+         .push(index);
+   }
+   spawn_decode_task(Arc::clone(&permit), move || {
+      let output_budget = OutputBudget::new(options.max_output_bytes);
+      let batches = decode_batches(&jobs);
+      // The pipeline only carries `DecodeError`; keep the caller's own error.
+      let mut consumer_error = None;
+      let decoded = decode_native_frame_batches_to_jpeg_each(
+         &batches,
+         options.quality,
+         options.size,
+         &output_budget,
+         &stop,
+         |batch, token, image| {
+            let (tick, indices) =
+               answers
+                  .remove(&(jobs[batch].plan.gop, token))
+                  .ok_or_else(|| {
+                     DecodeError::BackendContract("decoded an unrequested thumbnail".to_string())
+                  })?;
+            on_frame(&indices, frame_from_image(&track, tick, image)).map_err(|error| {
+               consumer_error = Some(error);
+               DecodeError::OutputLimit("thumbnail consumer stopped".to_string())
+            })
+         },
+      );
+      match consumer_error {
+         Some(error) => Err(error),
+         None => decoded.map_err(map_decode_error),
+      }
+   })
+   .await
+}
+
+async fn extraction_permit() -> Arc<OwnedSemaphorePermit> {
+   Arc::new(
+      Arc::clone(&EXTRACTION_PERMITS)
+         .acquire_owned()
+         .await
+         .expect("the thumbnail-extraction semaphore is never closed"),
+   )
+}
+
 /// Returns the permit with the jobs so callers retain admission through decode and assembly.
 async fn load_decode_jobs(
    reader: &dyn StreamReader,
@@ -439,12 +447,7 @@ async fn load_decode_jobs(
    tables: &VideoSampleTables,
    reserve_error: &'static str,
 ) -> Result<(Arc<OwnedSemaphorePermit>, Vec<DecodeJob>)> {
-   let permit = Arc::new(
-      Arc::clone(&EXTRACTION_PERMITS)
-         .acquire_owned()
-         .await
-         .expect("the thumbnail-extraction semaphore is never closed"),
-   );
+   let permit = extraction_permit().await;
    let wanted_samples = samples_for_gops(plans.iter().map(|plan| plan.gop))?;
    let mut sample_read_budget = SampleReadBudget::default();
    let mut samples = read_samples_coalesced(
@@ -477,11 +480,9 @@ async fn load_decode_jobs(
          })?);
       }
       jobs.push(DecodeJob {
-         gop: plan.gop,
+         plan,
          avc_config,
          samples: gop_samples,
-         tokens: plan.tokens,
-         wanted: plan.wanted,
       });
    }
    Ok((permit, jobs))
@@ -507,7 +508,7 @@ async fn run_decode_jobs(
          jobs
             .into_iter()
             .zip(outputs)
-            .map(|(job, decoded)| (job.gop, decoded))
+            .map(|(job, decoded)| (job.plan.gop, decoded))
             .collect::<Vec<_>>(),
       )
    })
@@ -522,8 +523,8 @@ fn decode_batches(jobs: &[DecodeJob]) -> Vec<H264DecodeBatch<'_, SampleData>> {
       .map(|job| H264DecodeBatch {
          config: &job.avc_config,
          samples: &job.samples,
-         tokens: &job.tokens,
-         wanted: &job.wanted,
+         tokens: &job.plan.tokens,
+         wanted: &job.plan.wanted,
       })
       .collect()
 }
@@ -939,6 +940,26 @@ fn truncate_and_validate_gops(
    Ok(truncated_gops)
 }
 
+/// Decode each distinct keyframe once, in sample order, retaining its output count.
+fn plan_keyframes(targets: &[ExactTarget]) -> Result<Vec<JobPlan>> {
+   let mut counts = BTreeMap::new();
+   for target in targets {
+      *counts.entry((target.gop, target.token)).or_insert(0) += 1;
+   }
+   let mut plans = Vec::new();
+   plans
+      .try_reserve(counts.len())
+      .map_err(|_| MediaParserError::InvalidFormat("too many thumbnail keyframes".to_string()))?;
+   for ((gop, token), count) in counts {
+      plans.push(JobPlan {
+         gop,
+         tokens: vec![token],
+         wanted: vec![(token, count)],
+      });
+   }
+   Ok(plans)
+}
+
 fn keyframe_target(
    track: &VideoTrack,
    tables: &VideoSampleTables,
@@ -958,15 +979,7 @@ fn keyframe_target(
       .tick(sync_sample)
       .and_then(|tick| u64::try_from(tick.max(0)).ok())
       .ok_or_else(|| MediaParserError::InvalidFormat("invalid video timing tables".to_string()))?;
-   Ok(ExactTarget {
-      gop: Gop {
-         start_sample: sync_sample,
-         end_sample: sync_sample,
-      },
-      sample_index: sync_sample,
-      presentation_tick,
-      token: FrameToken::new(0),
-   })
+   Ok(ExactTarget::keyframe(sync_sample, presentation_tick))
 }
 
 fn frame_from_image(track: &VideoTrack, presentation_tick: u64, image: DecodedImage) -> Frame {
@@ -1674,40 +1687,20 @@ pub(crate) mod native_test_cases {
    pub(crate) async fn real_decode_job_produces_an_image_from_a_shared_sample_region_case() {
       let reader =
          InMemoryReader(include_bytes!("../../../tests/fixtures/bframes_video.mp4").to_vec());
-      let moov = find_and_read_moov_box(&reader).await.unwrap();
-      let index = ThumbnailIndex::from_moov(&moov, 0).unwrap();
-      let target =
-         keyframe_target(&index.track, &index.tables, &index.timeline, Duration::ZERO).unwrap();
-      let mut budget = SampleReadBudget::default();
-      let mut samples = read_samples_coalesced(
+      let index = ThumbnailIndex::read(&reader, 0).await.unwrap();
+      let (targets, plans) = index.keyframe_plans(&[Duration::ZERO]).unwrap();
+      let (permit, jobs) = load_decode_jobs(
          &reader,
-         &[target.sample_index],
-         &index.tables.sizes,
-         &index.tables.stsc,
-         &index.tables.chunk_offsets,
-         THUMBNAIL_SAMPLE_READ_LIMITS,
-         &mut budget,
+         plans,
+         &index.tables,
+         "too many thumbnail keyframes",
       )
       .await
       .unwrap();
-      let job = DecodeJob {
-         gop: target.gop,
-         avc_config: avc_config_for_range(&index.tables, target.sample_index, target.sample_index)
-            .unwrap()
-            .clone(),
-         samples: vec![samples.remove(&target.sample_index).unwrap()],
-         tokens: vec![FrameToken::new(0)],
-         wanted: vec![(FrameToken::new(0), 1)],
-      };
-
+      assert_eq!(jobs.len(), 1);
       let images = run_decode_jobs(
-         Arc::new(
-            Arc::clone(&EXTRACTION_PERMITS)
-               .acquire_owned()
-               .await
-               .unwrap(),
-         ),
-         vec![job],
+         permit,
+         jobs,
          JpegQuality::default(),
          ThumbnailSize::default(),
          None,
@@ -1715,6 +1708,6 @@ pub(crate) mod native_test_cases {
       .await
       .expect("the fixture-backed decode job must succeed");
 
-      assert!(images.contains_key(&(target.gop, FrameToken::new(0))));
+      assert!(images.contains_key(&(targets[0].gop, FrameToken::new(0))));
    }
 }
